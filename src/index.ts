@@ -350,12 +350,22 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
   // Multi-source proxy pool inspection & live test routes (Geonode + Proxifly IN)
   if (path === "/api/proxies") {
     const proxyOpts = resolveProxyOptions(env, url, null);
+    const aliasProto = url.searchParams.get("protocol")?.trim().toLowerCase();
+    if (!url.searchParams.has("proxy_protocol") && (aliasProto === "http" || aliasProto === "https" || aliasProto === "socks5" || aliasProto === "socks4")) {
+      proxyOpts.protocol = aliasProto;
+    }
+    const aliasCountry = url.searchParams.get("country")?.trim().toUpperCase();
+    if (!url.searchParams.has("proxy_country") && aliasCountry !== undefined) {
+      proxyOpts.country = aliasCountry;
+    }
     const refresh = parseBool(url.searchParams.get("refresh"), false);
     const pool = await getProxyPool(env, ctx, proxyOpts, refresh, logger);
     return jsonResponse({
       count: pool.proxies.length,
       cached: pool.cached,
       source: proxyOpts.source || "all",
+      protocol: proxyOpts.protocol,
+      country: proxyOpts.country,
       sourceUrl: pool.sourceUrl,
       sources: pool.sources,
       proxies: pool.proxies,

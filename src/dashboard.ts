@@ -1141,8 +1141,8 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       try {
         const data = await apiFetch("/api/proxies", {
           source: $("proxySourceFilter").value,
-          protocol: $("proxyProtoFilter").value,
-          country: $("proxyCountryFilter").value,
+          proxy_protocol: $("proxyProtoFilter").value,
+          proxy_country: $("proxyCountryFilter").value,
           refresh: refresh ? "1" : "",
         });
         const srcLabel = (data.source || $("proxySourceFilter").value || "all").toUpperCase();

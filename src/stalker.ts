@@ -1124,12 +1124,15 @@ export async function getSeriesEpisodes(
       const eps = Array.isArray(epsApi.data.js?.data) ? epsApi.data.js!.data : [];
       eps.forEach((ep, idx) => {
         const n = Number(ep.series_number ?? idx + 1) || idx + 1;
+        const fallbackCmd =
+          String(ep.cmd || season.cmd || seriesItem.cmd || "").trim() ||
+          (seasonId && seasonId !== "0" ? `/media/file_${seasonId}.mpg` : "");
         episodes.push({
           id: `${seriesItem.id}:${seasonId}:${n}`,
           seriesNumber: n,
           seasonNumber,
           name: `${seriesItem.name} S${String(seasonNumber).padStart(2, "0")}E${String(n).padStart(2, "0")}${ep.name ? ` - ${String(ep.name)}` : ""}`,
-          cmd: String(ep.cmd || season.cmd || ""),
+          cmd: fallbackCmd,
           categoryId: seriesItem.categoryId,
           groupTitle: `Series | ${seriesItem.groupTitle}`,
           logo: seriesItem.logo,
@@ -1172,21 +1175,43 @@ export async function createStreamLink(
     cmd = `ffrt http://localhost/ch/${opts.idOrCmd}`;
   }
 
-  const attempts: Array<{ type: "itv" | "vod" | "series"; episode?: number }> = [
-    { type: opts.type, episode: opts.episode },
+  const attempts: Array<{ type: "itv" | "vod" | "series"; cmd: string; episode?: number; minimal?: boolean }> = [
+    { type: opts.type, cmd, episode: opts.episode },
   ];
-  // Many Stalker portals require type=vod for series create_link calls!
+  const seenAttempts = new Set<string>([`${opts.type}|${cmd}|${opts.episode ?? ""}|0`]);
+  const addAttempt = (type: "itv" | "vod" | "series", c: string, episode?: number, minimal = false) => {
+    const key = `${type}|${c}|${episode ?? ""}|${minimal ? 1 : 0}`;
+    if (!c || seenAttempts.has(key)) return;
+    seenAttempts.add(key);
+    attempts.push({ type, cmd: c, episode, minimal });
+  };
+
   if (opts.type === "series") {
-    attempts.push({ type: "vod", episode: opts.episode });
+    // Many Stalker portals require type=vod for series create_link calls!
+    addAttempt("vod", cmd, opts.episode);
+    addAttempt(opts.type, cmd, opts.episode, true);
   } else if (opts.type === "vod" && !opts.episode && /\.mpg$/i.test(cmd)) {
-    attempts.push({ type: "vod", episode: 1 });
+    // Portals like Ditto return invalid "?token=..." for series stored in VOD unless &series=1 is passed
+    addAttempt("vod", cmd, 1);
+  }
+
+  // Some Ministra/Stalker portals (e.g. Fusion/gk) list "/media/<id>.mpg" but require "/media/file_<id>.mpg" in create_link
+  const mediaIdMatch = cmd.match(/^\/media\/(\d+)\.mpg$/i);
+  if (mediaIdMatch) {
+    const fileCmd = `/media/file_${mediaIdMatch[1]}.mpg`;
+    addAttempt("vod", fileCmd, opts.episode);
+    if (opts.type === "series") {
+      addAttempt("series", fileCmd, opts.episode);
+    } else if (!opts.episode) {
+      addAttempt("vod", fileCmd, 1);
+    }
   }
 
   let lastErr: unknown = null;
   for (const attempt of attempts) {
     const epParam = attempt.episode ? `&series=${attempt.episode}` : "";
-    const extra = attempt.type === "itv" ? "" : "&forced_storage=0&disable_ad=0&download=0";
-    const query = `type=${attempt.type}&action=create_link&cmd=${encodeURIComponent(cmd)}${epParam}${extra}&JsHttpRequest=1-xml`;
+    const extra = attempt.type === "itv" || attempt.minimal ? "" : "&forced_storage=0&disable_ad=0&download=0";
+    const query = `type=${attempt.type}&action=create_link&cmd=${encodeURIComponent(attempt.cmd)}${epParam}${extra}&JsHttpRequest=1-xml`;
     try {
       const api = await stalkerGetJson<{ cmd?: string }>(
         env,
@@ -1199,12 +1224,23 @@ export async function createStreamLink(
       );
       const raw = (api.data.js?.cmd || "").trim();
       if (raw) {
-        return resolveReturnedStreamUrl(portal, raw);
+        const resolved = resolveReturnedStreamUrl(portal, raw);
+        // Only accept valid http(s) URLs; skip malformed portal replies like "?token=..." so fallback attempts can run
+        if (/^https?:\/\//i.test(resolved)) {
+          return resolved;
+        }
+        logger?.warn("create_link_invalid_url_skipped", {
+          type: attempt.type,
+          cmd: attempt.cmd,
+          episode: attempt.episode,
+          raw: raw.slice(0, 80),
+        });
       }
     } catch (err) {
       lastErr = err;
       logger?.warn("create_link_attempt_failed", {
         type: attempt.type,
+        cmd: attempt.cmd,
         episode: attempt.episode,
         error: err instanceof Error ? err.message : String(err),
       });
