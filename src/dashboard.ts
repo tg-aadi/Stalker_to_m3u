@@ -1227,6 +1227,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           '<div class="field"><label>Device ID</label><input name="deviceId" placeholder="Optional" /></div>' +
           '<div class="field"><label>STB Type</label><input name="stbType" value="MAG250" /></div>' +
           '<div class="field"><label>Protocol</label><select name="protocol"><option value="http">http</option><option value="https">https</option></select></div>' +
+          '<div class="field"><label>API Path (optional, auto-detected if blank)</label><input name="apiPath" placeholder="e.g. /portal.php or /stalker_portal/server/load.php" /></div>' +
           '<button type="submit" class="btn-primary">Save Portal to KV</button>' +
         '</form>'
       );

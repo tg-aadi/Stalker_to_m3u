@@ -103,6 +103,7 @@ test/
    # Optional:
    npx wrangler secret put API_KEY
    npx wrangler secret put PORTALS_JSON
+   npx wrangler secret put CUSTOM_PROXY_URL   # e.g. http://user:pass@my-vps:3128 or socks5://user:pass@my-vps:1080
 
    npm run deploy
    ```

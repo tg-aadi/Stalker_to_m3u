@@ -1,4 +1,4 @@
-import { cacheDelete, portalCachePrefix, withJsonCache } from "./cache";
+import { cacheDelete, cacheGetJson, cachePutJson, portalCachePrefix, withJsonCache } from "./cache";
 import { parseIntEnv } from "./config";
 import { generateHardwareVersions } from "./crypto";
 import type { RequestLogger } from "./logger";
@@ -20,14 +20,34 @@ import type {
   VodItem,
 } from "./types";
 
-function basePortalUrl(portal: PortalConfig): string {
-  return `${portal.protocol}://${portal.host}/stalker_portal`;
+/**
+ * Common Stalker/Ministra API endpoints across IPTV providers.
+ */
+export const CANDIDATE_API_PATHS = [
+  "/stalker_portal/server/load.php",
+  "/portal.php",
+  "/server/load.php",
+  "/c/server/load.php",
+];
+
+function portalApiUrl(portal: PortalConfig, apiPath?: string): string {
+  const chosen = apiPath || portal.apiPath || CANDIDATE_API_PATHS[0];
+  const normalized = chosen.startsWith("/") ? chosen : `/${chosen}`;
+  return `${portal.protocol}://${portal.host}${normalized}`;
 }
 
-export function buildStalkerHeaders(portal: PortalConfig, token = ""): Record<string, string> {
+function portalReferer(portal: PortalConfig, apiPath?: string): string {
+  const chosen = apiPath || portal.apiPath || CANDIDATE_API_PATHS[0];
+  if (chosen.startsWith("/stalker_portal/")) {
+    return `${portal.protocol}://${portal.host}/stalker_portal/c/`;
+  }
+  return `${portal.protocol}://${portal.host}/c/`;
+}
+
+export function buildStalkerHeaders(portal: PortalConfig, token = "", apiPath?: string): Record<string, string> {
   const headers: Record<string, string> = {
     Cookie: `mac=${portal.mac}; stb_lang=en; timezone=GMT`,
-    Referer: `${basePortalUrl(portal)}/c/`,
+    Referer: portalReferer(portal, apiPath),
     "User-Agent": portal.userAgent,
     "X-User-Agent": `Model: ${portal.stbType}; Link: WiFi`,
     Accept: "application/json, text/javascript, */*; q=0.01",
@@ -56,7 +76,7 @@ function normalizeLogoUrl(portal: PortalConfig, logo: string | undefined, kind: 
   if (!trimmed) return "";
   if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed;
   if (trimmed.startsWith("/")) return `${portal.protocol}://${portal.host}${trimmed}`;
-  if (kind === "live") return `${basePortalUrl(portal)}/misc/logos/320/${trimmed}`;
+  if (kind === "live") return `${portal.protocol}://${portal.host}/stalker_portal/misc/logos/320/${trimmed}`;
   return `${portal.protocol}://${portal.host}${trimmed.startsWith("/") ? "" : "/"}${trimmed}`;
 }
 
@@ -71,14 +91,16 @@ async function stalkerGetJson<T>(
   query: string,
   token: string,
   proxyOpts: ProxyFetchOptions,
-  logger?: RequestLogger
-): Promise<{ data: StalkerJsonResponse<T>; usedProxy: string | null }> {
-  const url = `${basePortalUrl(portal)}/server/load.php?${query}`;
+  logger?: RequestLogger,
+  apiPathOverride?: string
+): Promise<{ data: StalkerJsonResponse<T>; usedProxy: string | null; status: number; apiPath: string }> {
+  const apiPath = apiPathOverride || portal.apiPath || CANDIDATE_API_PATHS[0];
+  const url = `${portalApiUrl(portal, apiPath)}?${query}`;
   const res = await proxyFetch(
     env,
     ctx,
     url,
-    { headers: buildStalkerHeaders(portal, token) },
+    { headers: buildStalkerHeaders(portal, token, apiPath) },
     proxyOpts,
     logger
   );
@@ -87,15 +109,35 @@ async function stalkerGetJson<T>(
   }
   const text = await res.response.text();
   try {
-    return { data: JSON.parse(text) as StalkerJsonResponse<T>, usedProxy: res.usedProxy };
+    return {
+      data: JSON.parse(text) as StalkerJsonResponse<T>,
+      usedProxy: res.usedProxy,
+      status: res.response.status,
+      apiPath,
+    };
   } catch {
     throw new Error(`Stalker API returned non-JSON body: ${text.slice(0, 120)}`);
   }
 }
 
+async function getCachedApiPath(env: AppEnv, portal: PortalConfig): Promise<string | null> {
+  if (portal.apiPath) return portal.apiPath;
+  const cached = await cacheGetJson<{ apiPath: string }>(env, `portal:apipath:${portal.protocol}:${portal.host}`);
+  return cached?.apiPath || null;
+}
+
+async function saveCachedApiPath(env: AppEnv, ctx: ExecutionContext | null, portal: PortalConfig, apiPath: string): Promise<void> {
+  const write = cachePutJson(env, `portal:apipath:${portal.protocol}:${portal.host}`, { apiPath }, 7 * 24 * 60 * 60);
+  if (ctx) {
+    ctx.waitUntil(write);
+  } else {
+    await write;
+  }
+}
+
 /**
- * Tests a Stalker portal handshake (and best-effort profile/account_info) strictly through
- * the specified proxy node with no direct fallback.
+ * Tests a Stalker portal handshake (auto-trying common API paths like /portal.php)
+ * strictly through the specified proxy node with no direct fallback.
  */
 export async function probePortalViaProxy(
   portal: PortalConfig,
@@ -103,106 +145,113 @@ export async function probePortalViaProxy(
   timeoutMs = 5500
 ): Promise<ProxyScanResultItem> {
   const start = Date.now();
-  const base = `${basePortalUrl(portal)}/server/load.php`;
-  const headers = buildStalkerHeaders(portal, "");
+  const pathsToTry = portal.apiPath ? [portal.apiPath] : CANDIDATE_API_PATHS.slice(0, 3);
+  let lastError = "No handshake token returned";
+  let lastStatus: number | undefined;
 
   try {
-    const hsResp = await fetchThroughProxy(
-      `${base}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`,
-      { method: "GET", headers },
-      proxy,
-      timeoutMs
-    );
-    const status = hsResp.status;
-    if (!hsResp.ok) {
-      return {
+    for (const apiPath of pathsToTry) {
+      const base = portalApiUrl(portal, apiPath);
+      const headers = buildStalkerHeaders(portal, "", apiPath);
+      const hsResp = await fetchThroughProxy(
+        `${base}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`,
+        { method: "GET", headers },
         proxy,
-        hit: false,
-        status,
-        durationMs: Date.now() - start,
-        error: `Portal HTTP ${status}`,
-      };
-    }
-
-    const hsText = await hsResp.text();
-    let hsJson: StalkerJsonResponse<{ token?: string }>;
-    try {
-      hsJson = JSON.parse(hsText) as StalkerJsonResponse<{ token?: string }>;
-    } catch {
-      return {
-        proxy,
-        hit: false,
-        status,
-        durationMs: Date.now() - start,
-        error: "Non-JSON response (blocked or captive page)",
-      };
-    }
-
-    const token = hsJson.js?.token || "";
-    if (!token) {
-      return {
-        proxy,
-        hit: false,
-        status,
-        durationMs: Date.now() - start,
-        error: "No handshake token returned",
-      };
-    }
-
-    const result: ProxyScanResultItem = {
-      proxy,
-      hit: true,
-      status,
-      durationMs: Date.now() - start,
-      tokenReceived: true,
-    };
-
-    // Best-effort profile & account_info enrichment using the same proxy
-    try {
-      const { hwVersion, hwVersion2 } = await generateHardwareVersions(portal.mac, portal.serial);
-      const metrics = encodeURIComponent(
-        JSON.stringify({ mac: portal.mac, model: "", type: "STB", uid: "", device: "", random: "" })
+        timeoutMs
       );
-      const profQuery =
-        `type=stb&action=get_profile` +
-        `&hd=1&ver=ImageDescription:%200.2.18-r14-pub-250;%20PORTAL%20version:%205.5.0;%20API%20Version:%20328;` +
-        `&num_banks=2&sn=${encodeURIComponent(portal.serial)}` +
-        `&stb_type=${encodeURIComponent(portal.stbType)}&client_type=STB&image_version=218&video_out=hdmi` +
-        `&device_id=${encodeURIComponent(portal.deviceId)}&device_id2=${encodeURIComponent(portal.deviceId2)}` +
-        `&signature=&auth_second_step=1&hw_version=${encodeURIComponent(hwVersion)}` +
-        `&not_valid_token=0&metrics=${metrics}` +
-        `&hw_version_2=${encodeURIComponent(hwVersion2)}&api_signature=${encodeURIComponent(portal.apiSignature)}` +
-        `&prehash=&JsHttpRequest=1-xml`;
+      lastStatus = hsResp.status;
+      if (hsResp.status === 404 || hsResp.status === 405) {
+        lastError = `Portal HTTP ${hsResp.status} on ${apiPath}`;
+        continue;
+      }
+      if (!hsResp.ok) {
+        return {
+          proxy,
+          hit: false,
+          status: hsResp.status,
+          durationMs: Date.now() - start,
+          error: `Portal HTTP ${hsResp.status}`,
+        };
+      }
 
-      const authHeaders = buildStalkerHeaders(portal, token);
-      const profResp = await fetchThroughProxy(`${base}?${profQuery}`, { method: "GET", headers: authHeaders }, proxy, Math.min(timeoutMs, 4000));
-      if (profResp.ok) {
-        const profJson = JSON.parse(await profResp.text()) as StalkerJsonResponse<StalkerProfile>;
-        const prof = profJson.js && !Array.isArray(profJson.js) ? profJson.js : {};
-        if (prof.ip) result.serverIp = String(prof.ip);
-        if (prof.storages && typeof prof.storages === "object") {
-          const first = Object.values(prof.storages)[0];
-          if (first && first.max_online !== undefined) result.maxOnline = first.max_online;
+      const hsText = await hsResp.text();
+      let hsJson: StalkerJsonResponse<{ token?: string }>;
+      try {
+        hsJson = JSON.parse(hsText) as StalkerJsonResponse<{ token?: string }>;
+      } catch {
+        lastError = "Non-JSON response (blocked or captive page)";
+        continue;
+      }
+
+      const token = hsJson.js?.token || "";
+      if (!token) {
+        lastError = "No handshake token returned";
+        continue;
+      }
+
+      const result: ProxyScanResultItem = {
+        proxy,
+        hit: true,
+        status: hsResp.status,
+        durationMs: Date.now() - start,
+        tokenReceived: true,
+      };
+
+      // Best-effort profile & account_info enrichment using the same proxy & discovered path
+      try {
+        const { hwVersion, hwVersion2 } = await generateHardwareVersions(portal.mac, portal.serial);
+        const metrics = encodeURIComponent(
+          JSON.stringify({ mac: portal.mac, model: "", type: "STB", uid: "", device: "", random: "" })
+        );
+        const profQuery =
+          `type=stb&action=get_profile` +
+          `&hd=1&ver=ImageDescription:%200.2.18-r14-pub-250;%20PORTAL%20version:%205.5.0;%20API%20Version:%20328;` +
+          `&num_banks=2&sn=${encodeURIComponent(portal.serial)}` +
+          `&stb_type=${encodeURIComponent(portal.stbType)}&client_type=STB&image_version=218&video_out=hdmi` +
+          `&device_id=${encodeURIComponent(portal.deviceId)}&device_id2=${encodeURIComponent(portal.deviceId2)}` +
+          `&signature=&auth_second_step=1&hw_version=${encodeURIComponent(hwVersion)}` +
+          `&not_valid_token=0&metrics=${metrics}` +
+          `&hw_version_2=${encodeURIComponent(hwVersion2)}&api_signature=${encodeURIComponent(portal.apiSignature)}` +
+          `&prehash=&JsHttpRequest=1-xml`;
+
+        const authHeaders = buildStalkerHeaders(portal, token, apiPath);
+        const profResp = await fetchThroughProxy(`${base}?${profQuery}`, { method: "GET", headers: authHeaders }, proxy, Math.min(timeoutMs, 4000));
+        if (profResp.ok) {
+          const profJson = JSON.parse(await profResp.text()) as StalkerJsonResponse<StalkerProfile>;
+          const prof = profJson.js && !Array.isArray(profJson.js) ? profJson.js : {};
+          if (prof.ip) result.serverIp = String(prof.ip);
+          if (prof.storages && typeof prof.storages === "object") {
+            const first = Object.values(prof.storages)[0];
+            if (first && first.max_online !== undefined) result.maxOnline = first.max_online;
+          }
         }
+
+        const accResp = await fetchThroughProxy(
+          `${base}?type=account_info&action=get_main_info&JsHttpRequest=1-xml`,
+          { method: "GET", headers: authHeaders },
+          proxy,
+          Math.min(timeoutMs, 4000)
+        );
+        if (accResp.ok) {
+          const accJson = JSON.parse(await accResp.text()) as StalkerJsonResponse<StalkerAccountInfo>;
+          const acc = accJson.js && !Array.isArray(accJson.js) ? accJson.js : {};
+          if (acc.end_date) result.expires = String(acc.end_date);
+          if (acc.tariff_plan) result.tariff = String(acc.tariff_plan);
+        }
+      } catch {
+        // Handshake already succeeded; keep the hit even if enrichment timed out.
       }
 
-      const accResp = await fetchThroughProxy(
-        `${base}?type=account_info&action=get_main_info&JsHttpRequest=1-xml`,
-        { method: "GET", headers: authHeaders },
-        proxy,
-        Math.min(timeoutMs, 4000)
-      );
-      if (accResp.ok) {
-        const accJson = JSON.parse(await accResp.text()) as StalkerJsonResponse<StalkerAccountInfo>;
-        const acc = accJson.js && !Array.isArray(accJson.js) ? accJson.js : {};
-        if (acc.end_date) result.expires = String(acc.end_date);
-        if (acc.tariff_plan) result.tariff = String(acc.tariff_plan);
-      }
-    } catch {
-      // Handshake already succeeded; keep the hit even if enrichment timed out.
+      return result;
     }
 
-    return result;
+    return {
+      proxy,
+      hit: false,
+      status: lastStatus,
+      durationMs: Date.now() - start,
+      error: lastError,
+    };
   } catch (err) {
     return {
       proxy,
@@ -224,20 +273,53 @@ export async function createFreshSession(
   portal.hwVersion = hwVersion;
   portal.hwVersion2 = hwVersion2;
 
-  // Step 1: initial handshake
-  const hs1 = await stalkerGetJson<{ token?: string }>(
-    env,
-    ctx,
-    portal,
-    "type=stb&action=handshake&token=&JsHttpRequest=1-xml",
-    "",
-    proxyOpts,
-    logger
-  );
-  const initialToken = hs1.data.js?.token || "";
-  if (!initialToken) {
-    throw new Error("Portal handshake did not return an initial token");
+  // Determine ordered list of candidate API paths (explicit -> cached -> defaults)
+  const cachedPath = await getCachedApiPath(env, portal);
+  const pathCandidates: string[] = [];
+  if (portal.apiPath) pathCandidates.push(portal.apiPath);
+  else if (cachedPath) {
+    pathCandidates.push(cachedPath, ...CANDIDATE_API_PATHS.filter((p) => p !== cachedPath));
+  } else {
+    pathCandidates.push(...CANDIDATE_API_PATHS);
   }
+
+  // Step 1: initial handshake with automatic API-path detection
+  let hs1: Awaited<ReturnType<typeof stalkerGetJson<{ token?: string }>>> | null = null;
+  let activeApiPath = pathCandidates[0];
+  let lastError = "Portal handshake did not return an initial token";
+
+  for (const candidate of pathCandidates) {
+    try {
+      const attempt = await stalkerGetJson<{ token?: string }>(
+        env,
+        ctx,
+        portal,
+        "type=stb&action=handshake&token=&JsHttpRequest=1-xml",
+        "",
+        proxyOpts,
+        logger,
+        candidate
+      );
+      if (attempt.data.js?.token) {
+        hs1 = attempt;
+        activeApiPath = candidate;
+        portal.apiPath = candidate;
+        if (candidate !== cachedPath) {
+          await saveCachedApiPath(env, ctx, portal, candidate);
+        }
+        break;
+      }
+      lastError = `Portal handshake returned empty token on ${candidate}`;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      logger?.warn("handshake_path_attempt_failed", { apiPath: candidate, error: lastError });
+    }
+  }
+
+  if (!hs1 || !hs1.data.js?.token) {
+    throw new Error(lastError);
+  }
+  const initialToken = hs1.data.js.token;
 
   // Step 2: get_profile (authenticate STB)
   const metrics = encodeURIComponent(
@@ -261,19 +343,28 @@ export async function createFreshSession(
     `&hw_version_2=${encodeURIComponent(hwVersion2)}&api_signature=${encodeURIComponent(portal.apiSignature)}` +
     `&prehash=&JsHttpRequest=1-xml`;
 
-  const profRes = await stalkerGetJson<StalkerProfile>(
-    env,
-    ctx,
-    portal,
-    profileQuery,
-    initialToken,
-    proxyOpts,
-    logger
-  );
-  const profile: StalkerProfile =
-    profRes.data.js && !Array.isArray(profRes.data.js) ? profRes.data.js : {};
+  let profile: StalkerProfile = {};
+  let profProxy: string | null = null;
+  try {
+    const profRes = await stalkerGetJson<StalkerProfile>(
+      env,
+      ctx,
+      portal,
+      profileQuery,
+      initialToken,
+      proxyOpts,
+      logger,
+      activeApiPath
+    );
+    profProxy = profRes.usedProxy;
+    if (profRes.data.js && !Array.isArray(profRes.data.js)) {
+      profile = profRes.data.js;
+    }
+  } catch (err) {
+    logger?.warn("get_profile_failed", { error: err instanceof Error ? err.message : String(err) });
+  }
 
-  // Step 3: second handshake (some portals return the same token, others rotate)
+  // Step 3: optional second handshake WITH Bearer token; keep initialToken if portal rejects or omits rotation
   let finalToken = initialToken;
   try {
     const hs2 = await stalkerGetJson<{ token?: string }>(
@@ -281,9 +372,10 @@ export async function createFreshSession(
       ctx,
       portal,
       `type=stb&action=handshake&token=${encodeURIComponent(initialToken)}&JsHttpRequest=1-xml`,
-      "",
+      initialToken,
       proxyOpts,
-      logger
+      logger,
+      activeApiPath
     );
     if (hs2.data.js?.token) {
       finalToken = hs2.data.js.token;
@@ -304,7 +396,8 @@ export async function createFreshSession(
       "type=account_info&action=get_main_info&JsHttpRequest=1-xml",
       finalToken,
       proxyOpts,
-      logger
+      logger,
+      activeApiPath
     );
     if (accRes.data.js && !Array.isArray(accRes.data.js)) {
       accountInfo = accRes.data.js;
@@ -321,7 +414,7 @@ export async function createFreshSession(
     accountInfo,
     obtainedAt: Date.now(),
     cached: false,
-    usedProxy: hs1.usedProxy || profRes.usedProxy,
+    usedProxy: hs1.usedProxy || profProxy,
   };
 }
 
@@ -334,6 +427,10 @@ export async function getSession(
   forceRefresh = false,
   logger?: RequestLogger
 ): Promise<StalkerSession> {
+  if (!portal.apiPath) {
+    const cachedPath = await getCachedApiPath(env, portal);
+    if (cachedPath) portal.apiPath = cachedPath;
+  }
   const ttl = parseIntEnv(env.TOKEN_CACHE_TTL, 1800, 60);
   const key = `${portalCachePrefix(portalKey)}session`;
   const result = await withJsonCache<StalkerSession>(

@@ -5,6 +5,8 @@ import type {
   AppEnv,
   PortalConfig,
   ProxyFetchOptions,
+  ProxyMode,
+  ProxyNode,
   ProxyProtocol,
   SafePortalSummary,
 } from "./types";
@@ -94,6 +96,9 @@ function normalizePortalEntry(
     stbType: (raw.stbType || raw.stb_type || env.STALKER_STB_TYPE || "MAG250").trim(),
     apiSignature: (raw.apiSignature || raw.api_signature || env.STALKER_API_SIGNATURE || "263").trim(),
     userAgent: (raw.userAgent || raw.user_agent || defaultUserAgent(env)).trim(),
+    apiPath: raw.apiPath?.trim()
+      ? (raw.apiPath.trim().startsWith("/") ? raw.apiPath.trim() : `/${raw.apiPath.trim()}`)
+      : undefined,
     useProxy: typeof raw.useProxy === "boolean" ? raw.useProxy : undefined,
     proxyCountry: raw.proxyCountry?.trim().toUpperCase() || undefined,
     proxyProtocol: isValidProtocol(raw.proxyProtocol) ? raw.proxyProtocol : undefined,
@@ -157,15 +162,12 @@ export async function loadAllPortals(env: AppEnv): Promise<Array<{ portal: Porta
     });
   }
 
-  // 4. Overlay pinned working proxies saved by the proxy scanner
+  // 4. Overlay pinned working proxies saved by the proxy scanner (used as fallback in direct_first mode, or primary when proxy is enabled)
   const pinnedMap = await listPinnedProxies(env);
   for (const entry of entries) {
     const pinned = pinnedMap[entry.portal.id];
     if (pinned && pinned.ip && pinned.port) {
       entry.portal.preferredProxy = pinned;
-      if (entry.portal.useProxy === undefined) {
-        entry.portal.useProxy = true;
-      }
     }
   }
 
@@ -205,6 +207,7 @@ export function toSafePortalSummary(
     protocol: portal.protocol,
     macMasked: maskMac(portal.mac),
     stbType: portal.stbType,
+    apiPath: portal.apiPath,
     source,
     useProxy: portal.useProxy,
     preferredProxy: pp ? `${pp.protocol}://${pp.ip}:${pp.port} (${pp.country})` : null,
@@ -283,18 +286,75 @@ export async function getPortalCacheKey(portal: PortalConfig): Promise<string> {
   return (await sha256Hex(fingerprint)).slice(0, 16);
 }
 
+export function parseCustomProxyUrl(raw: string | undefined): ProxyNode | null {
+  if (!raw || !raw.trim()) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  const proto = parsed.protocol.replace(":", "").toLowerCase();
+  if (!isValidProtocol(proto)) return null;
+  const port = parsed.port
+    ? Number.parseInt(parsed.port, 10)
+    : proto === "https"
+      ? 443
+      : proto === "socks5" || proto === "socks4"
+        ? 1080
+        : 8080;
+  if (!parsed.hostname || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+
+  return {
+    id: `custom:${parsed.hostname}:${port}`,
+    ip: parsed.hostname,
+    port,
+    protocol: proto,
+    protocols: [proto],
+    country: "CUSTOM",
+    city: "",
+    anonymityLevel: "private",
+    latency: 0,
+    responseTime: 0,
+    speed: 0,
+    upTime: 100,
+    lastChecked: Math.floor(Date.now() / 1000),
+    username: parsed.username ? decodeURIComponent(parsed.username) : undefined,
+    password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
+  };
+}
+
 export function resolveProxyOptions(
   env: AppEnv,
   url: URL,
   portal?: PortalConfig | null
 ): ProxyFetchOptions {
   const qProxy = url.searchParams.get("proxy");
-  const enabled =
-    qProxy !== null
-      ? parseBool(qProxy, false)
-      : typeof portal?.useProxy === "boolean"
-        ? portal.useProxy
-        : Boolean(portal?.preferredProxy) || parseBool(env.PROXY_ENABLED, false);
+  const customProxy = parseCustomProxyUrl(env.CUSTOM_PROXY_URL);
+  const envEnabled = parseBool(env.PROXY_ENABLED, false);
+
+  let mode: ProxyMode = "direct_first";
+  let enabled = false;
+
+  if (qProxy !== null) {
+    if (parseBool(qProxy, false)) {
+      mode = "proxy_first";
+      enabled = true;
+    } else {
+      mode = "direct_only";
+      enabled = false;
+    }
+  } else if (portal?.useProxy === false) {
+    mode = "direct_only";
+    enabled = false;
+  } else if (portal?.useProxy === true || envEnabled) {
+    mode = "proxy_first";
+    enabled = true;
+  } else {
+    // Default: fast direct connection first, automatic fallback to customProxy / pinned proxy / Geonode on block or failure
+    mode = "direct_first";
+    enabled = Boolean(customProxy || portal?.preferredProxy);
+  }
 
   const qProto = url.searchParams.get("proxy_protocol")?.trim().toLowerCase();
   const envProto = (env.PROXY_PROTOCOL || "http").trim().toLowerCase();
@@ -313,6 +373,7 @@ export function resolveProxyOptions(
 
   return {
     enabled,
+    mode,
     apiUrl: env.PROXY_API_URL || "https://proxylist.geonode.com/api/proxy-list",
     protocol,
     country,
@@ -322,6 +383,7 @@ export function resolveProxyOptions(
     cacheTtl: parseIntEnv(env.PROXY_CACHE_TTL, 300, 60),
     fallbackDirect: parseBool(env.PROXY_FALLBACK_DIRECT, true),
     preferredProxy: portal?.preferredProxy ?? null,
+    customProxy,
   };
 }
 

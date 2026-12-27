@@ -326,20 +326,30 @@ function buildRawHttpRequest(
   requestTarget: string,
   method: string,
   hostHeader: string,
-  headers: Headers
+  headers: Headers,
+  proxyAuthHeader?: string
 ): string {
   const lines: string[] = [`${method} ${requestTarget} HTTP/1.1`, `Host: ${hostHeader}`];
-  const skip = new Set(["host", "connection", "proxy-connection", "accept-encoding", "transfer-encoding"]);
+  const skip = new Set(["host", "connection", "proxy-connection", "proxy-authorization", "accept-encoding", "transfer-encoding"]);
   headers.forEach((value, key) => {
     if (!skip.has(key.toLowerCase())) {
       lines.push(`${key}: ${value}`);
     }
   });
+  if (proxyAuthHeader) {
+    lines.push(`Proxy-Authorization: ${proxyAuthHeader}`);
+  }
   // Request uncompressed identity bytes for reliable streaming across proxy tunnels.
   lines.push("Accept-Encoding: identity");
   lines.push("Connection: close");
   lines.push("", "");
   return lines.join("\r\n");
+}
+
+function buildProxyAuthHeader(proxy: ProxyNode): string | undefined {
+  if (!proxy.username) return undefined;
+  const creds = `${proxy.username}:${proxy.password || ""}`;
+  return `Basic ${btoa(creds)}`;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -362,16 +372,38 @@ async function performSocks5Handshake(
   socket: Socket,
   targetHost: string,
   targetPort: number,
-  timeoutMs: number
+  timeoutMs: number,
+  username?: string,
+  password?: string
 ): Promise<void> {
   const writer = socket.writable.getWriter();
   const reader = socket.readable.getReader();
   try {
-    // Greeting: SOCKS5, 1 auth method (no auth = 0x00)
-    await writer.write(new Uint8Array([0x05, 0x01, 0x00]));
+    const hasAuth = Boolean(username);
+    // Greeting: offer no-auth (0x00) and optionally user/pass (0x02)
+    await writer.write(hasAuth ? new Uint8Array([0x05, 0x02, 0x00, 0x02]) : new Uint8Array([0x05, 0x01, 0x00]));
     const greetResp = await withTimeout(reader.read(), timeoutMs, "SOCKS5 greeting");
-    if (!greetResp.value || greetResp.value.length < 2 || greetResp.value[0] !== 0x05 || greetResp.value[1] !== 0x00) {
-      throw new Error("SOCKS5 proxy rejected no-auth greeting");
+    if (!greetResp.value || greetResp.value.length < 2 || greetResp.value[0] !== 0x05) {
+      throw new Error("SOCKS5 proxy sent invalid greeting response");
+    }
+    const chosenMethod = greetResp.value[1];
+    if (chosenMethod === 0x02) {
+      if (!username) throw new Error("SOCKS5 proxy requires username/password auth");
+      const u = new TextEncoder().encode(username);
+      const p = new TextEncoder().encode(password || "");
+      const authReq = new Uint8Array(3 + u.length + p.length);
+      authReq[0] = 0x01;
+      authReq[1] = u.length;
+      authReq.set(u, 2);
+      authReq[2 + u.length] = p.length;
+      authReq.set(p, 3 + u.length);
+      await writer.write(authReq);
+      const authResp = await withTimeout(reader.read(), timeoutMs, "SOCKS5 auth");
+      if (!authResp.value || authResp.value.length < 2 || authResp.value[1] !== 0x00) {
+        throw new Error("SOCKS5 username/password authentication failed");
+      }
+    } else if (chosenMethod !== 0x00) {
+      throw new Error(`SOCKS5 proxy rejected auth methods (method=${chosenMethod})`);
     }
 
     // CONNECT request using domain name (0x03)
@@ -465,7 +497,7 @@ async function socketToHttpResponse(
  * Fetches an HTTP(S) URL through a single Geonode HTTP/HTTPS or SOCKS5 proxy using cloudflare:sockets.
  * Note: Cloudflare Workers blocks outbound TCP to Cloudflare IP ranges and private/loopback addresses.
  */
-export async function fetchThroughProxy(
+async function fetchThroughProxyOnce(
   targetUrl: string,
   init: RequestInit,
   proxy: ProxyNode,
@@ -478,6 +510,7 @@ export async function fetchThroughProxy(
   const targetPort = url.port ? Number.parseInt(url.port, 10) : isHttps ? 443 : 80;
   const hostHeader = url.port ? `${url.hostname}:${url.port}` : url.hostname;
   const pathAndQuery = `${url.pathname}${url.search}`;
+  const proxyAuthHeader = buildProxyAuthHeader(proxy);
 
   const rawSocket = connect(
     { hostname: proxy.ip, port: proxy.port },
@@ -488,7 +521,7 @@ export async function fetchThroughProxy(
     await withTimeout(rawSocket.opened, timeoutMs, `Connect ${proxy.ip}:${proxy.port}`);
 
     if (proxy.protocol === "socks5") {
-      await performSocks5Handshake(rawSocket, url.hostname, targetPort, timeoutMs);
+      await performSocks5Handshake(rawSocket, url.hostname, targetPort, timeoutMs, proxy.username, proxy.password);
       const activeSocket = isHttps ? rawSocket.startTls({ expectedServerHostname: url.hostname }) : rawSocket;
       const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers);
       return await socketToHttpResponse(activeSocket, reqText, timeoutMs);
@@ -498,7 +531,8 @@ export async function fetchThroughProxy(
     if (isHttps) {
       // Establish CONNECT tunnel, then upgrade to TLS
       const writer = rawSocket.writable.getWriter();
-      const connectReq = `CONNECT ${url.hostname}:${targetPort} HTTP/1.1\r\nHost: ${url.hostname}:${targetPort}\r\nProxy-Connection: keep-alive\r\n\r\n`;
+      const authLine = proxyAuthHeader ? `Proxy-Authorization: ${proxyAuthHeader}\r\n` : "";
+      const connectReq = `CONNECT ${url.hostname}:${targetPort} HTTP/1.1\r\nHost: ${url.hostname}:${targetPort}\r\n${authLine}Proxy-Connection: keep-alive\r\n\r\n`;
       await withTimeout(writer.write(new TextEncoder().encode(connectReq)), timeoutMs, "HTTP CONNECT write");
       writer.releaseLock();
 
@@ -516,7 +550,7 @@ export async function fetchThroughProxy(
     }
 
     // Plain HTTP absolute-URI proxy request
-    const reqText = buildRawHttpRequest(targetUrl, method, hostHeader, headers);
+    const reqText = buildRawHttpRequest(targetUrl, method, hostHeader, headers, proxyAuthHeader);
     return await socketToHttpResponse(rawSocket, reqText, timeoutMs);
   } catch (err) {
     // Fire-and-forget close so dead half-open sockets do not stall timeout handling
@@ -525,8 +559,37 @@ export async function fetchThroughProxy(
   }
 }
 
+export async function fetchThroughProxy(
+  targetUrl: string,
+  init: RequestInit,
+  proxy: ProxyNode,
+  timeoutMs: number,
+  maxRedirects = 3
+): Promise<Response> {
+  let currentUrl = targetUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const resp = await fetchThroughProxyOnce(currentUrl, init, proxy, timeoutMs);
+    const isRedirect = resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308;
+    const location = resp.headers.get("location");
+    if (!isRedirect || !location || init.redirect === "manual" || hop === maxRedirects) {
+      return resp;
+    }
+    try {
+      currentUrl = new URL(location, currentUrl).toString();
+    } catch {
+      return resp;
+    }
+  }
+  throw new Error("Exceeded maximum proxy redirects");
+}
+
+function shouldFallbackFromDirect(status: number): boolean {
+  return status === 403 || status === 429 || status === 502 || status === 503 || status === 520 || status === 521 || status === 522 || status === 524;
+}
+
 /**
- * Fetches a URL optionally routed through the cached Geonode proxy pool with automatic failover.
+ * Fetches a URL supporting direct_only, direct_first (default — fast & resilient),
+ * and proxy_first modes with customProxy -> preferredProxy -> Geonode pool failover.
  */
 export async function proxyFetch(
   env: AppEnv,
@@ -537,28 +600,41 @@ export async function proxyFetch(
   logger?: RequestLogger
 ): Promise<ProxyFetchResult> {
   const attempts: ProxyFetchResult["attempts"] = [];
+  const effectiveMode =
+    options.mode ?? (options.enabled ? "proxy_first" : "direct_only");
 
-  if (!options.enabled) {
+  const doDirect = async (label: string) => {
     const start = Date.now();
     const response = await fetch(targetUrl, {
       ...init,
       signal: init.signal ?? AbortSignal.timeout(Math.max(10000, options.timeoutMs)),
     });
-    attempts.push({ target: "direct", ok: response.ok, status: response.status, durationMs: Date.now() - start });
+    attempts.push({ target: label, ok: response.ok, status: response.status, durationMs: Date.now() - start });
+    return response;
+  };
+
+  if (effectiveMode === "direct_only") {
+    const response = await doDirect("direct");
     return { response, usedProxy: null, attempts };
   }
 
-  let proxies: ProxyNode[] = [];
-  try {
-    const pool = await getProxyPool(env, ctx, options, false, logger);
-    proxies = pool.proxies;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    logger?.warn("geonode_pool_load_failed", { error: message });
-    attempts.push({ target: "geonode-api", ok: false, error: message, durationMs: 0 });
+  let directFallbackResponse: Response | null = null;
+  if (effectiveMode === "direct_first") {
+    try {
+      const response = await doDirect("direct");
+      if (!shouldFallbackFromDirect(response.status)) {
+        return { response, usedProxy: null, attempts };
+      }
+      directFallbackResponse = response;
+      logger?.warn("direct_fetch_blocked_trying_proxy", { targetUrl, status: response.status });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      attempts.push({ target: "direct", ok: false, error: message, durationMs: 0 });
+      logger?.warn("direct_fetch_failed_trying_proxy", { targetUrl, error: message });
+    }
   }
 
-  // Prioritize portal's pinned hit proxy first, then spread load across the top 15 Geonode proxies
+  // Build deduplicated proxy candidate list: customProxy -> preferredProxy -> Geonode pool
   const candidates: ProxyNode[] = [];
   const seen = new Set<string>();
   const addCandidate = (node: ProxyNode) => {
@@ -568,23 +644,37 @@ export async function proxyFetch(
     candidates.push(node);
   };
 
+  if (options.customProxy) {
+    addCandidate(options.customProxy);
+  }
   if (options.preferredProxy) {
     addCandidate(options.preferredProxy);
   }
 
-  const topSlice = proxies.slice(0, Math.min(proxies.length, 15));
-  if (topSlice.length > 0) {
-    const startIdx = Math.floor(Math.random() * topSlice.length);
-    for (let i = 0; i < topSlice.length && candidates.length < Math.max(options.maxAttempts, options.preferredProxy ? 2 : 1); i++) {
-      addCandidate(topSlice[(startIdx + i) % topSlice.length]);
+  // Only fetch the Geonode pool if we need additional fallback candidates
+  if (candidates.length < Math.max(options.maxAttempts, 2)) {
+    try {
+      const pool = await getProxyPool(env, ctx, options, false, logger);
+      const topSlice = pool.proxies.slice(0, Math.min(pool.proxies.length, 15));
+      if (topSlice.length > 0) {
+        const startIdx = Math.floor(Math.random() * topSlice.length);
+        for (let i = 0; i < topSlice.length && candidates.length < Math.max(options.maxAttempts, 2); i++) {
+          addCandidate(topSlice[(startIdx + i) % topSlice.length]);
+        }
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      logger?.warn("geonode_pool_load_failed", { error: message });
+      attempts.push({ target: "geonode-api", ok: false, error: message, durationMs: 0 });
     }
   }
 
+  const perProxyTimeout = Math.min(options.timeoutMs, 5500);
   for (const node of candidates) {
     const label = `${node.protocol}://${node.ip}:${node.port} (${node.country})`;
     const start = Date.now();
     try {
-      const response = await fetchThroughProxy(targetUrl, init, node, options.timeoutMs);
+      const response = await fetchThroughProxy(targetUrl, init, node, perProxyTimeout);
       attempts.push({ target: label, ok: true, status: response.status, durationMs: Date.now() - start });
       logger?.info("proxy_fetch_succeeded", { proxy: label, status: response.status, durationMs: Date.now() - start });
       return { response, usedProxy: label, attempts };
@@ -595,16 +685,15 @@ export async function proxyFetch(
     }
   }
 
-  if (options.fallbackDirect) {
-    const start = Date.now();
-    const response = await fetch(targetUrl, {
-      ...init,
-      signal: init.signal ?? AbortSignal.timeout(Math.max(10000, options.timeoutMs)),
-    });
-    attempts.push({ target: "direct-fallback", ok: response.ok, status: response.status, durationMs: Date.now() - start });
+  if (directFallbackResponse) {
+    return { response: directFallbackResponse, usedProxy: null, attempts };
+  }
+
+  if (effectiveMode === "proxy_first" && options.fallbackDirect) {
+    const response = await doDirect("direct-fallback");
     return { response, usedProxy: null, attempts };
   }
 
-  const lastError = attempts[attempts.length - 1]?.error || "No working Geonode proxies available";
-  throw new Error(`All proxy attempts failed: ${lastError}`);
+  const lastError = attempts[attempts.length - 1]?.error || "No working proxy available";
+  throw new Error(`All fetch attempts failed: ${lastError}`);
 }

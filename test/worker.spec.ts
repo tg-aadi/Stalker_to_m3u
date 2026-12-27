@@ -1,7 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { cacheGetJson, cachePutJson } from "../src/cache";
-import { maskMac, normalizeHost } from "../src/config";
+import { maskMac, normalizeHost, parseCustomProxyUrl, resolveProxyOptions } from "../src/config";
 import { generateHardwareVersions, timingSafeEqualStrings } from "../src/crypto";
 import { filterAndSortChannels, generateM3U } from "../src/m3u";
 import {
@@ -86,6 +86,27 @@ describe("crypto & config helpers", () => {
     expect(await timingSafeEqualStrings("super-secret", "super-secret")).toBe(true);
     expect(await timingSafeEqualStrings("super-secret", "wrong")).toBe(false);
     expect(await timingSafeEqualStrings("", "super-secret")).toBe(false);
+  });
+
+  it("parses authenticated CUSTOM_PROXY_URL and defaults to direct_first mode", () => {
+    const node = parseCustomProxyUrl("socks5://alice:s3cr3t@proxy.example.com:1080");
+    expect(node?.protocol).toBe("socks5");
+    expect(node?.ip).toBe("proxy.example.com");
+    expect(node?.port).toBe(1080);
+    expect(node?.username).toBe("alice");
+    expect(node?.password).toBe("s3cr3t");
+
+    const baseEnv = env as unknown as AppEnv;
+    const defaultOpts = resolveProxyOptions(baseEnv, new URL("https://example.com/api/status"), samplePortal);
+    expect(defaultOpts.mode).toBe("direct_first");
+
+    const forcedProxy = resolveProxyOptions(baseEnv, new URL("https://example.com/api/status?proxy=1"), samplePortal);
+    expect(forcedProxy.mode).toBe("proxy_first");
+    expect(forcedProxy.enabled).toBe(true);
+
+    const forcedDirect = resolveProxyOptions(baseEnv, new URL("https://example.com/api/status?proxy=0"), samplePortal);
+    expect(forcedDirect.mode).toBe("direct_only");
+    expect(forcedDirect.enabled).toBe(false);
   });
 });
 

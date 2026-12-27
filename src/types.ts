@@ -10,6 +10,8 @@ export interface PortalConfig {
   stbType: string;
   apiSignature: string;
   userAgent: string;
+  /** Optional custom Stalker API endpoint path (e.g. /portal.php or /stalker_portal/server/load.php) */
+  apiPath?: string;
   hwVersion?: string;
   hwVersion2?: string;
   /** Optional portal-specific proxy override */
@@ -27,6 +29,7 @@ export interface SafePortalSummary {
   protocol: "http" | "https";
   macMasked: string;
   stbType: string;
+  apiPath?: string;
   source: "default" | "env" | "kv" | "query";
   useProxy?: boolean;
   preferredProxy?: string | null;
@@ -148,10 +151,15 @@ export interface ProxyNode {
   lastChecked: number;
   isp?: string;
   org?: string;
+  username?: string;
+  password?: string;
 }
+
+export type ProxyMode = "direct_first" | "proxy_first" | "direct_only";
 
 export interface ProxyFetchOptions {
   enabled: boolean;
+  mode?: ProxyMode;
   apiUrl: string;
   protocol: ProxyProtocol;
   country: string;
@@ -161,6 +169,7 @@ export interface ProxyFetchOptions {
   cacheTtl: number;
   fallbackDirect: boolean;
   preferredProxy?: ProxyNode | null;
+  customProxy?: ProxyNode | null;
 }
 
 export interface ProxyFetchResult {
@@ -233,6 +242,7 @@ export interface AppSecrets {
   STALKER_DEVICE_ID?: string;
   STALKER_DEVICE_ID_2?: string;
   PORTALS_JSON?: string;
+  CUSTOM_PROXY_URL?: string;
 }
 
 export type AppEnv = {
