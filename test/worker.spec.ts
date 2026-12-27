@@ -1,0 +1,304 @@
+import { env, exports } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+import { cacheGetJson, cachePutJson } from "../src/cache";
+import { maskMac, normalizeHost } from "../src/config";
+import { generateHardwareVersions, timingSafeEqualStrings } from "../src/crypto";
+import { filterAndSortChannels, generateM3U } from "../src/m3u";
+import {
+  buildGeonodeUrl,
+  createChunkedDecoderStream,
+  normalizeGeonodeProxies,
+  parseHttpResponseHead,
+} from "../src/proxy";
+import { isAllowedUpstreamUrl, rewriteHlsManifest } from "../src/stream";
+import type { AppEnv, Channel, PortalConfig } from "../src/types";
+
+const samplePortal: PortalConfig = {
+  id: "demo",
+  name: "Demo Portal",
+  host: "portal.example.com:8080",
+  protocol: "http",
+  mac: "00:1A:79:AA:BB:CC",
+  serial: "SN12345",
+  deviceId: "DEV1",
+  deviceId2: "DEV2",
+  stbType: "MAG250",
+  apiSignature: "263",
+  userAgent: "MAG250-UA",
+};
+
+const sampleChannels: Channel[] = [
+  {
+    id: "1",
+    name: "Sky Sports HD",
+    cmd: "ffrt http://localhost/ch/101",
+    streamId: "101",
+    tvgId: "sky.sports",
+    genreId: "10",
+    groupTitle: "Sports",
+    logo: "http://portal.example.com/101.png",
+    number: "5",
+    hd: true,
+    archive: true,
+  },
+  {
+    id: "2",
+    name: "CNN News",
+    cmd: "ffrt http://localhost/ch/102",
+    streamId: "102",
+    tvgId: "cnn",
+    genreId: "20",
+    groupTitle: "News",
+    logo: "",
+    number: "2",
+    hd: false,
+  },
+  {
+    id: "3",
+    name: "Adult Channel",
+    cmd: "ffrt http://localhost/ch/103",
+    streamId: "103",
+    tvgId: "",
+    genreId: "30",
+    groupTitle: "Adult",
+    logo: "",
+    number: "99",
+    hd: true,
+  },
+];
+
+describe("crypto & config helpers", () => {
+  it("normalizes hosts and masks MAC addresses", () => {
+    expect(normalizeHost("https://portal.example.com:8443/stalker_portal/")).toEqual({
+      host: "portal.example.com:8443",
+      protocol: "https",
+    });
+    expect(maskMac("00:1A:79:AA:BB:CC")).toBe("00:1A:79:**:**:CC");
+  });
+
+  it("generates deterministic Stalker hardware versions", async () => {
+    const hw = await generateHardwareVersions("00:1A:79:AA:BB:CC", "SN12345");
+    expect(hw.hwVersion).toMatch(/^1\.7-BD-[0-9A-F]{2}$/);
+    expect(hw.hwVersion2).toMatch(/^[0-9a-f]{32}$/);
+  });
+
+  it("compares secrets safely using constant-time SHA-256 comparison", async () => {
+    expect(await timingSafeEqualStrings("super-secret", "super-secret")).toBe(true);
+    expect(await timingSafeEqualStrings("super-secret", "wrong")).toBe(false);
+    expect(await timingSafeEqualStrings("", "super-secret")).toBe(false);
+  });
+});
+
+describe("M3U generator & filtering", () => {
+  it("filters by group, excludeGroup, hdOnly, and sorts by name", () => {
+    const filtered = filterAndSortChannels(sampleChannels, {
+      type: "live",
+      excludeGroup: "adult",
+      hdOnly: true,
+      sort: "name_asc",
+      streamMode: "redirect",
+    });
+    expect(filtered.map((c) => c.name)).toEqual(["Sky Sports HD"]);
+  });
+
+  it("generates M3U with proxy mode, custom UA, VOD, and forwarded params", () => {
+    const m3u = generateM3U({
+      origin: "https://worker.example.com",
+      portal: samplePortal,
+      profile: { ip: "1.2.3.4", created: "2026-01-01", storages: { s1: { max_online: 2 } } },
+      accountInfo: { end_date: "2027-01-01", tariff_plan: "VIP" },
+      clientIp: "9.9.9.9",
+      usedProxy: "http://198.51.100.5:8080 (DE)",
+      cached: true,
+      channels: [sampleChannels[0]],
+      vodItems: [
+        {
+          id: "m1",
+          name: "Interstellar",
+          cmd: "/media/123.mpg",
+          categoryId: "5",
+          groupTitle: "Sci-Fi",
+          logo: "http://img/m1.jpg",
+          year: "2014",
+        },
+      ],
+      options: {
+        type: "all",
+        streamMode: "proxy",
+        useProxy: true,
+        proxyCountry: "DE",
+        userAgent: "VLC/3.0.20",
+        portalId: "demo",
+        includeInfo: true,
+      },
+    });
+    expect(m3u).toContain("#EXTM3U");
+    expect(m3u).toContain("Portal | Info");
+    expect(m3u).toContain('catchup="default"');
+    expect(m3u).toContain("#EXTVLCOPT:http-user-agent=VLC/3.0.20");
+    expect(m3u).toContain("https://worker.example.com/101.m3u8?portal=demo&mode=proxy&proxy=1&proxy_country=DE&ua=VLC%2F3.0.20");
+    expect(m3u).toContain("VOD | Sci-Fi");
+    expect(m3u).toContain("/stream/vod/m1.mp4?");
+  });
+});
+
+describe("HLS & SSRF safeguards", () => {
+  it("blocks private and loopback upstream URLs", () => {
+    expect(isAllowedUpstreamUrl("http://127.0.0.1:8080/live.m3u8")).toBe(false);
+    expect(isAllowedUpstreamUrl("http://169.254.169.254/latest/meta-data")).toBe(false);
+    expect(isAllowedUpstreamUrl("http://10.0.0.1/stream")).toBe(false);
+    expect(isAllowedUpstreamUrl("http://192.168.1.10/stream")).toBe(false);
+    expect(isAllowedUpstreamUrl("ftp://example.com/file")).toBe(false);
+    expect(isAllowedUpstreamUrl("https://cdn.example.com/live/master.m3u8")).toBe(true);
+  });
+
+  it("rewrites relative HLS segments and KEY URIs through /proxy/segment", () => {
+    const manifest = [
+      "#EXTM3U",
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+      "#EXTINF:6.0,",
+      "seg001.ts",
+    ].join("\n");
+    const rewritten = rewriteHlsManifest(
+      manifest,
+      "https://cdn.example.com/live/index.m3u8",
+      "https://worker.example.com",
+      { proxy: "1" }
+    );
+    expect(rewritten).toContain(
+      'URI="https://worker.example.com/proxy/segment?u=https%3A%2F%2Fcdn.example.com%2Flive%2Fkey.bin&proxy=1"'
+    );
+    expect(rewritten).toContain(
+      "https://worker.example.com/proxy/segment?u=https%3A%2F%2Fcdn.example.com%2Flive%2Fseg001.ts&proxy=1"
+    );
+  });
+});
+
+describe("Geonode proxy helpers & HTTP tunnel parsers", () => {
+  it("normalizes and sorts Geonode proxy list entries", () => {
+    const nodes = normalizeGeonodeProxies(
+      [
+        {
+          ip: "198.51.100.1",
+          port: "8080",
+          protocols: ["http"],
+          country: "us",
+          upTime: 95,
+          responseTime: 300,
+        },
+        {
+          ip: "198.51.100.2",
+          port: "1080",
+          protocols: ["socks5"],
+          country: "de",
+          upTime: 99,
+          responseTime: 100,
+        },
+        {
+          ip: "198.51.100.3",
+          port: "3128",
+          protocols: ["http"],
+          country: "nl",
+          upTime: 98,
+          responseTime: 120,
+        },
+      ],
+      "http",
+      70
+    );
+    expect(nodes.map((n) => n.ip)).toEqual(["198.51.100.3", "198.51.100.1"]);
+  });
+
+  it("builds Geonode API URL with protocol and country filters", () => {
+    const url = buildGeonodeUrl(
+      { apiUrl: "https://proxylist.geonode.com/api/proxy-list", protocol: "http", country: "in" },
+      40
+    );
+    expect(url).toContain("limit=40");
+    expect(url).toContain("protocols=http");
+    expect(url).toContain("country=IN");
+  });
+
+  it("parses raw HTTP/1.1 response head", () => {
+    const head = parseHttpResponseHead(
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Test: alpha\r\n"
+    );
+    expect(head.status).toBe(200);
+    expect(head.statusText).toBe("OK");
+    expect(head.headers.get("content-type")).toBe("application/json");
+    expect(head.headers.get("x-test")).toBe("alpha");
+  });
+
+  it("decodes HTTP chunked transfer streams", async () => {
+    const encoded = new TextEncoder().encode("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoded.subarray(0, 7));
+        controller.enqueue(encoded.subarray(7));
+        controller.close();
+      },
+    }).pipeThrough(createChunkedDecoderStream());
+
+    const text = await new Response(stream).text();
+    expect(text).toBe("hello world");
+  });
+});
+
+describe("Workers runtime KV & HTTP endpoints", () => {
+  it("stores and retrieves JSON in STALKER_KV and handles missing keys", async () => {
+    const appEnv = env as unknown as AppEnv;
+    expect(await cacheGetJson(appEnv, "missing-key")).toBeNull();
+    await cachePutJson(appEnv, "test-key", { hello: "edge" }, 120);
+    expect(await cacheGetJson<{ hello: string }>(appEnv, "test-key")).toEqual({ hello: "edge" });
+  });
+
+  it("serves futuristic HTML dashboard at /", async () => {
+    const resp = await exports.default.fetch("https://example.com/");
+    expect(resp.status).toBe(200);
+    expect(resp.headers.get("content-type")).toContain("text/html");
+    const html = await resp.text();
+    expect(html).toContain("STALKER // NEXUS");
+    expect(html).toContain("proxylist.geonode.com/api/proxy-list");
+  });
+
+  it("serves /health with proxy and KV status", async () => {
+    const resp = await exports.default.fetch("https://example.com/health");
+    expect(resp.status).toBe(200);
+    const data = (await resp.json()) as Record<string, unknown>;
+    expect(data.ok).toBe(true);
+    expect(data.kvBound).toBe(true);
+    expect(data.proxySource).toBe("https://proxylist.geonode.com/api/proxy-list");
+  });
+
+  it("handles CORS preflight OPTIONS requests", async () => {
+    const resp = await exports.default.fetch("https://example.com/api/channels", { method: "OPTIONS" });
+    expect(resp.status).toBe(204);
+    expect(resp.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
+  it("rejects malformed /api/portals POST and supports saving & listing KV portals", async () => {
+    const bad = await exports.default.fetch("https://example.com/api/portals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Missing creds" }),
+    });
+    expect(bad.status).toBe(400);
+
+    const create = await exports.default.fetch("https://example.com/api/portals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "test-portal",
+        name: "Test Portal",
+        host: "demo.example.com:8080",
+        mac: "00:1A:79:11:22:33",
+      }),
+    });
+    expect(create.status).toBe(201);
+
+    const list = await exports.default.fetch("https://example.com/api/portals");
+    const json = (await list.json()) as { portals: Array<{ id: string; macMasked: string }> };
+    const found = json.portals.find((p) => p.id === "test-portal");
+    expect(found?.macMasked).toBe("00:1A:79:**:**:33");
+  });
+});

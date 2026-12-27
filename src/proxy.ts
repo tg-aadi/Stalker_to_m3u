@@ -1,0 +1,597 @@
+import { connect } from "cloudflare:sockets";
+import { cacheGetJson, cachePutJson } from "./cache";
+import type { RequestLogger } from "./logger";
+import type {
+  AppEnv,
+  ProxyFetchOptions,
+  ProxyFetchResult,
+  ProxyNode,
+  ProxyProtocol,
+} from "./types";
+
+interface GeonodeRawProxy {
+  _id?: string;
+  ip?: string;
+  port?: string | number;
+  protocols?: string[];
+  country?: string;
+  city?: string;
+  anonymityLevel?: string;
+  latency?: number;
+  responseTime?: number;
+  speed?: number;
+  upTime?: number;
+  lastChecked?: number;
+  isp?: string;
+  org?: string;
+}
+
+interface GeonodeResponse {
+  data?: GeonodeRawProxy[];
+  total?: number;
+}
+
+const VALID_PROTOCOLS = new Set<ProxyProtocol>(["http", "https", "socks5", "socks4"]);
+
+/**
+ * Normalizes raw entries from https://proxylist.geonode.com/api/proxy-list into typed ProxyNodes.
+ */
+export function normalizeGeonodeProxies(
+  rawList: GeonodeRawProxy[],
+  preferredProtocol?: ProxyProtocol,
+  minUptime = 0
+): ProxyNode[] {
+  const nodes: ProxyNode[] = [];
+  for (const item of rawList) {
+    if (!item.ip || !item.port) continue;
+    const port = typeof item.port === "number" ? item.port : Number.parseInt(item.port, 10);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
+
+    const protocols = (item.protocols ?? [])
+      .map((p) => p.toLowerCase() as ProxyProtocol)
+      .filter((p) => VALID_PROTOCOLS.has(p));
+
+    if (protocols.length === 0) continue;
+    if (preferredProtocol && !protocols.includes(preferredProtocol)) continue;
+
+    const upTime = typeof item.upTime === "number" ? item.upTime : 0;
+    if (upTime < minUptime) continue;
+
+    const protocol: ProxyProtocol =
+      preferredProtocol && protocols.includes(preferredProtocol)
+        ? preferredProtocol
+        : protocols.includes("http")
+          ? "http"
+          : protocols.includes("socks5")
+            ? "socks5"
+            : protocols[0];
+
+    nodes.push({
+      id: item._id || `${item.ip}:${port}`,
+      ip: item.ip.trim(),
+      port,
+      protocol,
+      protocols,
+      country: (item.country || "??").toUpperCase(),
+      city: item.city || "",
+      anonymityLevel: item.anonymityLevel || "unknown",
+      latency: typeof item.latency === "number" ? Math.round(item.latency) : 0,
+      responseTime: typeof item.responseTime === "number" ? Math.round(item.responseTime) : 0,
+      speed: typeof item.speed === "number" ? Math.round(item.speed) : 0,
+      upTime: Math.round(upTime * 10) / 10,
+      lastChecked: typeof item.lastChecked === "number" ? item.lastChecked : 0,
+      isp: item.isp,
+      org: item.org,
+    });
+  }
+
+  // Sort by highest uptime, then lowest latency/responseTime
+  nodes.sort((a, b) => {
+    if (Math.abs(b.upTime - a.upTime) > 5) return b.upTime - a.upTime;
+    const latA = a.responseTime || a.latency || 99999;
+    const latB = b.responseTime || b.latency || 99999;
+    return latA - latB;
+  });
+
+  return nodes;
+}
+
+export function buildGeonodeUrl(options: Pick<ProxyFetchOptions, "apiUrl" | "protocol" | "country">, limit = 50): string {
+  const url = new URL(options.apiUrl || "https://proxylist.geonode.com/api/proxy-list");
+  url.searchParams.set("limit", String(limit));
+  url.searchParams.set("page", "1");
+  url.searchParams.set("sort_by", "lastChecked");
+  url.searchParams.set("sort_type", "desc");
+  if (options.protocol) {
+    url.searchParams.set("protocols", options.protocol);
+  }
+  if (options.country) {
+    url.searchParams.set("country", options.country.toUpperCase());
+  }
+  return url.toString();
+}
+
+export async function getProxyPool(
+  env: AppEnv,
+  ctx: ExecutionContext | null,
+  options: Pick<ProxyFetchOptions, "apiUrl" | "protocol" | "country" | "minUptime" | "cacheTtl">,
+  forceRefresh = false,
+  logger?: RequestLogger
+): Promise<{ proxies: ProxyNode[]; cached: boolean; sourceUrl: string }> {
+  const sourceUrl = buildGeonodeUrl(options, 60);
+  const cacheKey = `proxies:${options.protocol || "any"}:${options.country || "all"}:${options.minUptime}`;
+
+  if (!forceRefresh) {
+    const cached = await cacheGetJson<ProxyNode[]>(env, cacheKey);
+    if (cached && cached.length > 0) {
+      return { proxies: cached, cached: true, sourceUrl };
+    }
+  }
+
+  logger?.info("fetching_geonode_proxies", { sourceUrl });
+  const resp = await fetch(sourceUrl, {
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "Stalker-to-M3U-Worker/2.0",
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+
+  if (!resp.ok) {
+    throw new Error(`Geonode proxy API returned HTTP ${resp.status}`);
+  }
+
+  const data = (await resp.json()) as GeonodeResponse;
+  let proxies = normalizeGeonodeProxies(data.data ?? [], options.protocol, options.minUptime);
+
+  // Relax minUptime if strict filter yields zero results
+  if (proxies.length === 0 && options.minUptime > 0) {
+    proxies = normalizeGeonodeProxies(data.data ?? [], options.protocol, 0);
+  }
+
+  if (proxies.length > 0) {
+    const write = cachePutJson(env, cacheKey, proxies, Math.max(60, options.cacheTtl));
+    if (ctx) {
+      ctx.waitUntil(write);
+    } else {
+      await write;
+    }
+  }
+
+  return { proxies, cached: false, sourceUrl };
+}
+
+/**
+ * Decodes an HTTP/1.1 Transfer-Encoding: chunked body stream into raw bytes.
+ */
+export function createChunkedDecoderStream(): TransformStream<Uint8Array, Uint8Array> {
+  let buffer = new Uint8Array(0);
+  let state: "size" | "data" | "crlf" | "done" = "size";
+  let remaining = 0;
+
+  const append = (chunk: Uint8Array) => {
+    const merged = new Uint8Array(buffer.length + chunk.length);
+    merged.set(buffer, 0);
+    merged.set(chunk, buffer.length);
+    buffer = merged;
+  };
+
+  const indexOfCrlf = (arr: Uint8Array): number => {
+    for (let i = 0; i < arr.length - 1; i++) {
+      if (arr[i] === 13 && arr[i + 1] === 10) return i;
+    }
+    return -1;
+  };
+
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (state === "done") return;
+      append(chunk);
+
+      while (true) {
+        if (state === "size") {
+          const idx = indexOfCrlf(buffer);
+          if (idx === -1) return;
+          const line = new TextDecoder().decode(buffer.subarray(0, idx));
+          buffer = buffer.subarray(idx + 2);
+          const hex = line.split(";")[0].trim();
+          const size = Number.parseInt(hex, 16);
+          if (!Number.isFinite(size) || size < 0) {
+            controller.error(new Error(`Invalid chunk size: ${line}`));
+            return;
+          }
+          if (size === 0) {
+            state = "done";
+            controller.terminate();
+            return;
+          }
+          remaining = size;
+          state = "data";
+        }
+
+        if (state === "data") {
+          if (buffer.length === 0) return;
+          const take = Math.min(remaining, buffer.length);
+          controller.enqueue(buffer.subarray(0, take));
+          buffer = buffer.subarray(take);
+          remaining -= take;
+          if (remaining === 0) {
+            state = "crlf";
+          } else {
+            return;
+          }
+        }
+
+        if (state === "crlf") {
+          if (buffer.length < 2) return;
+          buffer = buffer.subarray(2);
+          state = "size";
+        }
+      }
+    },
+  });
+}
+
+/**
+ * Parses raw HTTP/1.1 response status line and headers.
+ */
+export function parseHttpResponseHead(headText: string): {
+  status: number;
+  statusText: string;
+  headers: Headers;
+} {
+  const lines = headText.split("\r\n");
+  const statusLine = lines.shift() || "";
+  const match = statusLine.match(/^HTTP\/\d\.\d\s+(\d{3})(?:\s+(.*))?$/i);
+  if (!match) {
+    throw new Error(`Malformed HTTP response status line: ${statusLine.slice(0, 80)}`);
+  }
+  const status = Number.parseInt(match[1], 10);
+  const statusText = (match[2] || "").trim();
+  const headers = new Headers();
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    headers.append(key, val);
+  }
+  return { status, statusText, headers };
+}
+
+function findHeaderEnd(bytes: Uint8Array): number {
+  for (let i = 0; i <= bytes.length - 4; i++) {
+    if (
+      bytes[i] === 13 &&
+      bytes[i + 1] === 10 &&
+      bytes[i + 2] === 13 &&
+      bytes[i + 3] === 10
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+async function readUntilHeaders(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxHeaderBytes = 65536
+): Promise<{ headText: string; remainder: Uint8Array }> {
+  let buffer = new Uint8Array(0);
+  while (true) {
+    const { value, done } = await reader.read();
+    if (value && value.length > 0) {
+      const merged = new Uint8Array(buffer.length + value.length);
+      merged.set(buffer, 0);
+      merged.set(value, buffer.length);
+      buffer = merged;
+      const end = findHeaderEnd(buffer);
+      if (end !== -1) {
+        const headText = new TextDecoder().decode(buffer.subarray(0, end));
+        const remainder = buffer.subarray(end + 4);
+        return { headText, remainder };
+      }
+      if (buffer.length > maxHeaderBytes) {
+        throw new Error("Upstream proxy HTTP header exceeded limit");
+      }
+    }
+    if (done) {
+      throw new Error("Connection closed before HTTP headers were received");
+    }
+  }
+}
+
+function createContentLengthStream(limit: number): TransformStream<Uint8Array, Uint8Array> {
+  let read = 0;
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      const remaining = limit - read;
+      if (remaining <= 0) {
+        controller.terminate();
+        return;
+      }
+      if (chunk.length >= remaining) {
+        controller.enqueue(chunk.subarray(0, remaining));
+        read += remaining;
+        controller.terminate();
+      } else {
+        controller.enqueue(chunk);
+        read += chunk.length;
+      }
+    },
+  });
+}
+
+function buildRawHttpRequest(
+  requestTarget: string,
+  method: string,
+  hostHeader: string,
+  headers: Headers
+): string {
+  const lines: string[] = [`${method} ${requestTarget} HTTP/1.1`, `Host: ${hostHeader}`];
+  const skip = new Set(["host", "connection", "proxy-connection", "accept-encoding", "transfer-encoding"]);
+  headers.forEach((value, key) => {
+    if (!skip.has(key.toLowerCase())) {
+      lines.push(`${key}: ${value}`);
+    }
+  });
+  // Request uncompressed identity bytes for reliable streaming across proxy tunnels.
+  lines.push("Accept-Encoding: identity");
+  lines.push("Connection: close");
+  lines.push("", "");
+  return lines.join("\r\n");
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
+async function performSocks5Handshake(
+  socket: Socket,
+  targetHost: string,
+  targetPort: number,
+  timeoutMs: number
+): Promise<void> {
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+  try {
+    // Greeting: SOCKS5, 1 auth method (no auth = 0x00)
+    await writer.write(new Uint8Array([0x05, 0x01, 0x00]));
+    const greetResp = await withTimeout(reader.read(), timeoutMs, "SOCKS5 greeting");
+    if (!greetResp.value || greetResp.value.length < 2 || greetResp.value[0] !== 0x05 || greetResp.value[1] !== 0x00) {
+      throw new Error("SOCKS5 proxy rejected no-auth greeting");
+    }
+
+    // CONNECT request using domain name (0x03)
+    const hostBytes = new TextEncoder().encode(targetHost);
+    const req = new Uint8Array(7 + hostBytes.length);
+    req[0] = 0x05; // VER
+    req[1] = 0x01; // CMD: CONNECT
+    req[2] = 0x00; // RSV
+    req[3] = 0x03; // ATYP: domain
+    req[4] = hostBytes.length;
+    req.set(hostBytes, 5);
+    req[5 + hostBytes.length] = (targetPort >> 8) & 0xff;
+    req[6 + hostBytes.length] = targetPort & 0xff;
+    await writer.write(req);
+
+    const connResp = await withTimeout(reader.read(), timeoutMs, "SOCKS5 connect");
+    if (!connResp.value || connResp.value.length < 2 || connResp.value[0] !== 0x05 || connResp.value[1] !== 0x00) {
+      const code = connResp.value?.[1] ?? -1;
+      throw new Error(`SOCKS5 CONNECT failed with code ${code}`);
+    }
+  } finally {
+    reader.releaseLock();
+    writer.releaseLock();
+  }
+}
+
+async function socketToHttpResponse(
+  socket: Socket,
+  requestText: string,
+  timeoutMs: number
+): Promise<Response> {
+  const writer = socket.writable.getWriter();
+  await withTimeout(writer.write(new TextEncoder().encode(requestText)), timeoutMs, "Proxy write");
+  writer.releaseLock();
+
+  const reader = socket.readable.getReader();
+  const { headText, remainder } = await withTimeout(readUntilHeaders(reader), timeoutMs, "Proxy read headers");
+  const { status, statusText, headers } = parseHttpResponseHead(headText);
+
+  const nullBody = status === 204 || status === 304 || (status >= 100 && status < 200);
+  if (nullBody) {
+    reader.releaseLock();
+    await socket.close().catch(() => {});
+    return new Response(null, { status, statusText, headers });
+  }
+
+  let bodyStream: ReadableStream<Uint8Array> = new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (remainder.length > 0) {
+        controller.enqueue(remainder);
+      }
+    },
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read();
+        if (done) {
+          controller.close();
+          await socket.close().catch(() => {});
+        } else if (value) {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        controller.error(err);
+        await socket.close().catch(() => {});
+      }
+    },
+    async cancel() {
+      await reader.cancel().catch(() => {});
+      await socket.close().catch(() => {});
+    },
+  });
+
+  const transferEncoding = (headers.get("transfer-encoding") || "").toLowerCase();
+  if (transferEncoding.includes("chunked")) {
+    bodyStream = bodyStream.pipeThrough(createChunkedDecoderStream());
+    headers.delete("transfer-encoding");
+  } else {
+    const contentLength = headers.get("content-length");
+    if (contentLength) {
+      const len = Number.parseInt(contentLength, 10);
+      if (Number.isFinite(len) && len >= 0) {
+        bodyStream = bodyStream.pipeThrough(createContentLengthStream(len));
+      }
+    }
+  }
+
+  return new Response(bodyStream, { status, statusText, headers });
+}
+
+/**
+ * Fetches an HTTP(S) URL through a single Geonode HTTP/HTTPS or SOCKS5 proxy using cloudflare:sockets.
+ * Note: Cloudflare Workers blocks outbound TCP to Cloudflare IP ranges and private/loopback addresses.
+ */
+export async function fetchThroughProxy(
+  targetUrl: string,
+  init: RequestInit,
+  proxy: ProxyNode,
+  timeoutMs: number
+): Promise<Response> {
+  const url = new URL(targetUrl);
+  const method = (init.method || "GET").toUpperCase();
+  const headers = new Headers(init.headers);
+  const isHttps = url.protocol === "https:";
+  const targetPort = url.port ? Number.parseInt(url.port, 10) : isHttps ? 443 : 80;
+  const hostHeader = url.port ? `${url.hostname}:${url.port}` : url.hostname;
+  const pathAndQuery = `${url.pathname}${url.search}`;
+
+  const rawSocket = connect(
+    { hostname: proxy.ip, port: proxy.port },
+    { secureTransport: isHttps && proxy.protocol !== "http" && proxy.protocol !== "socks5" ? "on" : "starttls", allowHalfOpen: true }
+  );
+
+  try {
+    await withTimeout(rawSocket.opened, timeoutMs, `Connect ${proxy.ip}:${proxy.port}`);
+
+    if (proxy.protocol === "socks5") {
+      await performSocks5Handshake(rawSocket, url.hostname, targetPort, timeoutMs);
+      const activeSocket = isHttps ? rawSocket.startTls({ expectedServerHostname: url.hostname }) : rawSocket;
+      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers);
+      return await socketToHttpResponse(activeSocket, reqText, timeoutMs);
+    }
+
+    // HTTP forward proxy
+    if (isHttps) {
+      // Establish CONNECT tunnel, then upgrade to TLS
+      const writer = rawSocket.writable.getWriter();
+      const connectReq = `CONNECT ${url.hostname}:${targetPort} HTTP/1.1\r\nHost: ${url.hostname}:${targetPort}\r\nProxy-Connection: keep-alive\r\n\r\n`;
+      await withTimeout(writer.write(new TextEncoder().encode(connectReq)), timeoutMs, "HTTP CONNECT write");
+      writer.releaseLock();
+
+      const reader = rawSocket.readable.getReader();
+      const { headText } = await withTimeout(readUntilHeaders(reader), timeoutMs, "HTTP CONNECT response");
+      reader.releaseLock();
+      const { status } = parseHttpResponseHead(headText);
+      if (status < 200 || status >= 300) {
+        throw new Error(`HTTP proxy CONNECT rejected with status ${status}`);
+      }
+
+      const tlsSocket = rawSocket.startTls({ expectedServerHostname: url.hostname });
+      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers);
+      return await socketToHttpResponse(tlsSocket, reqText, timeoutMs);
+    }
+
+    // Plain HTTP absolute-URI proxy request
+    const reqText = buildRawHttpRequest(targetUrl, method, hostHeader, headers);
+    return await socketToHttpResponse(rawSocket, reqText, timeoutMs);
+  } catch (err) {
+    await rawSocket.close().catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Fetches a URL optionally routed through the cached Geonode proxy pool with automatic failover.
+ */
+export async function proxyFetch(
+  env: AppEnv,
+  ctx: ExecutionContext | null,
+  targetUrl: string,
+  init: RequestInit,
+  options: ProxyFetchOptions,
+  logger?: RequestLogger
+): Promise<ProxyFetchResult> {
+  const attempts: ProxyFetchResult["attempts"] = [];
+
+  if (!options.enabled) {
+    const start = Date.now();
+    const response = await fetch(targetUrl, {
+      ...init,
+      signal: init.signal ?? AbortSignal.timeout(Math.max(10000, options.timeoutMs)),
+    });
+    attempts.push({ target: "direct", ok: response.ok, status: response.status, durationMs: Date.now() - start });
+    return { response, usedProxy: null, attempts };
+  }
+
+  let proxies: ProxyNode[] = [];
+  try {
+    const pool = await getProxyPool(env, ctx, options, false, logger);
+    proxies = pool.proxies;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger?.warn("geonode_pool_load_failed", { error: message });
+    attempts.push({ target: "geonode-api", ok: false, error: message, durationMs: 0 });
+  }
+
+  // Pick a random starting offset within the top 15 healthy proxies to spread load
+  const topSlice = proxies.slice(0, Math.min(proxies.length, 15));
+  const candidates: ProxyNode[] = [];
+  if (topSlice.length > 0) {
+    const startIdx = Math.floor(Math.random() * topSlice.length);
+    for (let i = 0; i < Math.min(options.maxAttempts, topSlice.length); i++) {
+      candidates.push(topSlice[(startIdx + i) % topSlice.length]);
+    }
+  }
+
+  for (const node of candidates) {
+    const label = `${node.protocol}://${node.ip}:${node.port} (${node.country})`;
+    const start = Date.now();
+    try {
+      const response = await fetchThroughProxy(targetUrl, init, node, options.timeoutMs);
+      attempts.push({ target: label, ok: true, status: response.status, durationMs: Date.now() - start });
+      logger?.info("proxy_fetch_succeeded", { proxy: label, status: response.status, durationMs: Date.now() - start });
+      return { response, usedProxy: label, attempts };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      attempts.push({ target: label, ok: false, error: message, durationMs: Date.now() - start });
+      logger?.warn("proxy_fetch_attempt_failed", { proxy: label, error: message });
+    }
+  }
+
+  if (options.fallbackDirect) {
+    const start = Date.now();
+    const response = await fetch(targetUrl, {
+      ...init,
+      signal: init.signal ?? AbortSignal.timeout(Math.max(10000, options.timeoutMs)),
+    });
+    attempts.push({ target: "direct-fallback", ok: response.ok, status: response.status, durationMs: Date.now() - start });
+    return { response, usedProxy: null, attempts };
+  }
+
+  const lastError = attempts[attempts.length - 1]?.error || "No working Geonode proxies available";
+  throw new Error(`All proxy attempts failed: ${lastError}`);
+}

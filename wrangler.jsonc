@@ -1,0 +1,59 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "stalker-to-m3u",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "upload_source_maps": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "STALKER_KV",
+      "id": "c1e2cd43807b4d65a28edbc8e10ce6c8"
+    }
+  ],
+  "vars": {
+    // Default Stalker Portal settings (non-secret; sensitive credentials should use `wrangler secret put`)
+    "DEFAULT_PORTAL_NAME": "Default Portal",
+    "STALKER_STB_TYPE": "MAG250",
+    "STALKER_API_SIGNATURE": "263",
+    "STALKER_PROTOCOL": "http",
+    "DEFAULT_USER_AGENT": "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3",
+    "ALLOW_QUERY_CREDENTIALS": "true",
+    "SHOW_INFO_GROUP": "true",
+    // Caching TTLs in seconds
+    "TOKEN_CACHE_TTL": "1800",
+    "PLAYLIST_CACHE_TTL": "900",
+    "VOD_CACHE_TTL": "1800",
+    // Proxy configuration (uses https://proxylist.geonode.com/api/proxy-list)
+    "PROXY_ENABLED": "false",
+    "PROXY_API_URL": "https://proxylist.geonode.com/api/proxy-list",
+    "PROXY_PROTOCOL": "http",
+    "PROXY_COUNTRY": "",
+    "PROXY_MIN_UPTIME": "70",
+    "PROXY_MAX_ATTEMPTS": "3",
+    "PROXY_TIMEOUT_MS": "7000",
+    "PROXY_CACHE_TTL": "300",
+    "PROXY_FALLBACK_DIRECT": "true",
+    // Stream delivery default: "redirect" (302) or "proxy" (stream through Worker)
+    "DEFAULT_STREAM_MODE": "redirect"
+  }
+  // Secrets (set with `npx wrangler secret put <NAME>` or in `.dev.vars` for local dev):
+  // - API_KEY             (optional: protects all endpoints when set)
+  // - STALKER_HOST        (e.g. example.com or example.com:8080)
+  // - STALKER_MAC         (e.g. 00:1A:79:XX:XX:XX)
+  // - STALKER_SERIAL      (optional device serial number)
+  // - STALKER_DEVICE_ID   (optional device_id)
+  // - STALKER_DEVICE_ID_2 (optional device_id_2)
+  // - PORTALS_JSON        (optional JSON array of named multi-portal profiles)
+}

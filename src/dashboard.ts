@@ -1,0 +1,1326 @@
+export interface DashboardBootstrap {
+  authRequired: boolean;
+  defaultStreamMode: "redirect" | "proxy";
+  defaultProxyEnabled: boolean;
+  defaultProxyProtocol: string;
+  defaultProxyCountry: string;
+  proxyApiUrl: string;
+  allowQueryCredentials: boolean;
+}
+
+export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
+  const safeBootstrap = JSON.stringify(bootstrap).replace(/</g, "\\u003c");
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STALKER // NEXUS — IPTV M3U Gateway</title>
+  <style>
+    :root {
+      --bg: #050810;
+      --bg-elev: rgba(13, 20, 36, 0.72);
+      --bg-card: rgba(15, 23, 42, 0.68);
+      --border: rgba(94, 234, 212, 0.16);
+      --border-strong: rgba(56, 189, 248, 0.42);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --violet: #a78bfa;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --radius: 16px;
+      --shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: var(--sans);
+      background:
+        radial-gradient(circle at 12% 10%, rgba(34, 211, 238, 0.14), transparent 36%),
+        radial-gradient(circle at 88% 12%, rgba(167, 139, 250, 0.16), transparent 38%),
+        radial-gradient(circle at 50% 90%, rgba(52, 211, 153, 0.08), transparent 42%),
+        var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(rgba(34, 211, 238, 0.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(34, 211, 238, 0.03) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: radial-gradient(ellipse at center, black 40%, transparent 90%);
+      z-index: 0;
+    }
+
+    .shell {
+      position: relative;
+      z-index: 1;
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 20px 64px;
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 22px;
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+      box-shadow: var(--shadow);
+      margin-bottom: 20px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand-orb {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--cyan), var(--violet));
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-family: var(--mono);
+      color: #031018;
+      box-shadow: 0 0 28px rgba(34, 211, 238, 0.45);
+    }
+
+    .brand h1 {
+      font-size: 1.15rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      background: linear-gradient(90deg, #fff, var(--cyan), var(--violet));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .brand p {
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .topbar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-family: var(--mono);
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 10px var(--emerald);
+    }
+    .dot.warn { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+    .dot.err { background: var(--rose); box-shadow: 0 0 10px var(--rose); }
+
+    /* Inputs & Buttons */
+    input, select, textarea {
+      background: rgba(6, 11, 24, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 10px;
+      color: var(--text);
+      padding: 9px 12px;
+      font-size: 0.86rem;
+      font-family: var(--sans);
+      outline: none;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14);
+    }
+
+    button, .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.75);
+      color: var(--text);
+      padding: 9px 14px;
+      border-radius: 10px;
+      font-size: 0.83rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: transform 0.15s, border-color 0.2s, background 0.2s, box-shadow 0.2s;
+    }
+
+    button:hover, .btn:hover {
+      border-color: var(--border-strong);
+      background: rgba(34, 211, 238, 0.14);
+      transform: translateY(-1px);
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, rgba(34, 211, 238, 0.92), rgba(99, 102, 241, 0.92));
+      color: #031018;
+      border-color: transparent;
+      box-shadow: 0 6px 24px rgba(34, 211, 238, 0.28);
+    }
+    .btn-primary:hover {
+      background: linear-gradient(135deg, #67e8f9, #818cf8);
+      color: #031018;
+    }
+
+    .btn-danger {
+      border-color: rgba(251, 113, 133, 0.35);
+      color: var(--rose);
+    }
+    .btn-danger:hover {
+      background: rgba(251, 113, 133, 0.14);
+      border-color: var(--rose);
+    }
+
+    .btn-sm { padding: 6px 10px; font-size: 0.76rem; border-radius: 8px; }
+
+    /* Stats grid */
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+
+    .stat {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 18px;
+      backdrop-filter: blur(14px);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .stat::after {
+      content: "";
+      position: absolute;
+      inset: 0 auto auto 0;
+      height: 2px;
+      width: 100%;
+      background: linear-gradient(90deg, var(--cyan), transparent);
+      opacity: 0.55;
+    }
+
+    .stat-label {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+
+    .stat-value {
+      font-size: 1.05rem;
+      font-weight: 700;
+      font-family: var(--mono);
+      word-break: break-all;
+    }
+
+    /* Glass panels */
+    .panel {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      backdrop-filter: blur(16px);
+      box-shadow: var(--shadow);
+      margin-bottom: 20px;
+    }
+
+    .panel-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .panel-title h2 {
+      font-size: 0.95rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* Builder grid */
+    .builder-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field label {
+      font-size: 0.72rem;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .toggles {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.83rem;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .toggle input { accent-color: var(--cyan); width: 16px; height: 16px; }
+
+    .url-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: stretch;
+      background: rgba(3, 7, 18, 0.85);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      padding: 10px 12px;
+    }
+
+    .url-output {
+      flex: 1 1 300px;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      color: var(--cyan);
+      background: transparent;
+      border: none;
+      padding: 6px;
+      min-width: 0;
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .tab {
+      padding: 9px 16px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.65);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.84rem;
+      cursor: pointer;
+    }
+    .tab.active {
+      color: #031018;
+      background: linear-gradient(135deg, var(--cyan), var(--violet));
+      border-color: transparent;
+      box-shadow: 0 0 20px rgba(34, 211, 238, 0.35);
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 16px;
+      align-items: center;
+    }
+    .toolbar input { flex: 1 1 240px; }
+
+    /* Cards Grid */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 12px;
+    }
+
+    .item-card {
+      background: rgba(7, 12, 26, 0.82);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 13px;
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.18s, transform 0.18s;
+    }
+    .item-card:hover {
+      border-color: rgba(34, 211, 238, 0.45);
+      transform: translateY(-2px);
+    }
+
+    .item-head {
+      display: flex;
+      gap: 11px;
+      align-items: center;
+    }
+
+    .thumb {
+      width: 48px;
+      height: 48px;
+      border-radius: 10px;
+      object-fit: contain;
+      background: rgba(30, 41, 59, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.15);
+      flex-shrink: 0;
+    }
+
+    .thumb.poster {
+      width: 58px;
+      height: 82px;
+      object-fit: cover;
+    }
+
+    .item-meta { min-width: 0; flex: 1; }
+    .item-name {
+      font-weight: 700;
+      font-size: 0.9rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .item-sub {
+      font-size: 0.74rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-top: 2px;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 6px;
+      font-size: 0.66rem;
+      font-family: var(--mono);
+      font-weight: 700;
+      border: 1px solid rgba(34, 211, 238, 0.35);
+      color: var(--cyan);
+      background: rgba(34, 211, 238, 0.08);
+    }
+    .badge.violet { color: var(--violet); border-color: rgba(167, 139, 250, 0.38); background: rgba(167, 139, 250, 0.1); }
+    .badge.green { color: var(--emerald); border-color: rgba(52, 211, 153, 0.38); background: rgba(52, 211, 153, 0.1); }
+    .badge.amber { color: var(--amber); border-color: rgba(251, 191, 36, 0.38); background: rgba(251, 191, 36, 0.1); }
+
+    .item-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: auto;
+    }
+
+    /* Table for Proxies */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; font-family: var(--mono); }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid rgba(148, 163, 184, 0.12); }
+    th { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; }
+    tr:hover td { background: rgba(34, 211, 238, 0.04); }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.8);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(680px, 100%);
+      max-height: 84vh;
+      overflow-y: auto;
+      background: #0b1224;
+      border: 1px solid var(--border-strong);
+      border-radius: 18px;
+      padding: 22px;
+      box-shadow: var(--shadow);
+    }
+
+    /* Notice / Empty */
+    .empty {
+      text-align: center;
+      padding: 36px 20px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.85rem;
+    }
+
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: #0f172a;
+      border: 1px solid var(--cyan);
+      color: var(--text);
+      padding: 12px 18px;
+      border-radius: 12px;
+      font-size: 0.84rem;
+      font-family: var(--mono);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+      transform: translateY(100px);
+      opacity: 0;
+      transition: transform 0.25s, opacity 0.25s;
+      z-index: 80;
+    }
+    .toast.show { transform: translateY(0); opacity: 1; }
+
+    .auth-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      border-color: rgba(251, 191, 36, 0.45);
+      background: rgba(120, 53, 15, 0.2);
+    }
+    .auth-banner.show { display: flex; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-orb">S//</div>
+        <div>
+          <h1>Stalker // Nexus</h1>
+          <p>Cloudflare Workers • KV Cache • VOD/Series • Geonode Proxy Tunnel</p>
+        </div>
+      </div>
+      <div class="topbar-controls">
+        <select id="portalSelect" title="Select Portal"></select>
+        <button id="addPortalBtn" class="btn-sm">+ Portal</button>
+        <button id="purgeCacheBtn" class="btn-sm btn-danger">Purge Cache</button>
+        <span class="pill" id="statusPill"><span class="dot warn" id="statusDot"></span><span id="statusText">Connecting...</span></span>
+      </div>
+    </header>
+
+    <section class="panel auth-banner" id="authBanner">
+      <div>
+        <strong>API Key Protection Enabled</strong>
+        <div style="font-size:0.8rem;color:var(--muted);">Enter your Worker <code>API_KEY</code> to unlock status, playlists, and browsing.</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <input id="apiKeyInput" type="password" placeholder="API Key..." />
+        <button id="saveApiKeyBtn" class="btn-primary">Unlock</button>
+      </div>
+    </section>
+
+    <section class="stats">
+      <div class="stat"><div class="stat-label">Active Portal</div><div class="stat-value" id="statPortal">—</div></div>
+      <div class="stat"><div class="stat-label">Live Channels</div><div class="stat-value" id="statChannels">—</div></div>
+      <div class="stat"><div class="stat-label">Expires</div><div class="stat-value" id="statExpires">—</div></div>
+      <div class="stat"><div class="stat-label">Tariff / Max Online</div><div class="stat-value" id="statTariff">—</div></div>
+      <div class="stat"><div class="stat-label">Cache / Proxy</div><div class="stat-value" id="statCacheProxy">—</div></div>
+    </section>
+
+    <!-- Playlist Builder -->
+    <section class="panel">
+      <div class="panel-title">
+        <h2>⚡ Interactive M3U Playlist Builder</h2>
+        <span class="pill" id="builderHint">TiviMate • OTT Navigator • VLC • Kodi</span>
+      </div>
+      <div class="builder-grid">
+        <div class="field">
+          <label for="bType">Playlist Type</label>
+          <select id="bType">
+            <option value="live">Live TV (/playlist.m3u8)</option>
+            <option value="vod">VOD Movies (/vod.m3u8)</option>
+            <option value="series">Series (/series.m3u8)</option>
+            <option value="all">Combined (/all.m3u8)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bGroup">Include Groups (comma)</label>
+          <input id="bGroup" placeholder="e.g. Sports, Movies" />
+        </div>
+        <div class="field">
+          <label for="bExclude">Exclude Groups (comma)</label>
+          <input id="bExclude" placeholder="e.g. Adult, Radio" />
+        </div>
+        <div class="field">
+          <label for="bSearch">Search / Keyword</label>
+          <input id="bSearch" placeholder="e.g. Sky, ESPN, 4K" />
+        </div>
+        <div class="field">
+          <label for="bRegex">Regex Filter</label>
+          <input id="bRegex" placeholder="e.g. ^(BBC|HBO)" />
+        </div>
+        <div class="field">
+          <label for="bSort">Sort Order</label>
+          <select id="bSort">
+            <option value="default">Portal Default</option>
+            <option value="name_asc">Name (A → Z)</option>
+            <option value="name_desc">Name (Z → A)</option>
+            <option value="group">Group + Name</option>
+            <option value="number">Channel Number</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bStreamMode">Stream Delivery</label>
+          <select id="bStreamMode">
+            <option value="redirect">302 Redirect (Fastest)</option>
+            <option value="proxy">Stream Proxy (CORS + HLS Rewrite)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bProxy">Geonode Proxy Routing</label>
+          <select id="bProxy">
+            <option value="">Default (Env Setting)</option>
+            <option value="0">Force Direct</option>
+            <option value="1">Force Geonode Proxy</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bProxyCountry">Proxy Country</label>
+          <select id="bProxyCountry">
+            <option value="">Any Country</option>
+            <option value="US">United States (US)</option>
+            <option value="GB">United Kingdom (GB)</option>
+            <option value="DE">Germany (DE)</option>
+            <option value="FR">France (FR)</option>
+            <option value="NL">Netherlands (NL)</option>
+            <option value="CA">Canada (CA)</option>
+            <option value="IN">India (IN)</option>
+            <option value="SG">Singapore (SG)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bUaPreset">Custom User-Agent</label>
+          <select id="bUaPreset">
+            <option value="">Portal Default (MAG250)</option>
+            <option value="VLC/3.0.20 LibVLC/3.0.20">VLC Player</option>
+            <option value="TiviMate/4.7.0 (Android 12)">TiviMate</option>
+            <option value="OTT Navigator/1.6.9">OTT Navigator</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bLimit">Max Entries</label>
+          <input id="bLimit" type="number" min="1" placeholder="Unlimited" />
+        </div>
+      </div>
+
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="bHdOnly" /> HD / FHD / 4K Only</label>
+        <label class="toggle"><input type="checkbox" id="bInfo" checked /> Include Portal Info Group</label>
+      </div>
+
+      <div class="url-bar">
+        <input class="url-output" id="generatedUrl" readonly />
+        <button id="copyUrlBtn" class="btn-primary">Copy URL</button>
+        <a id="openUrlBtn" class="btn" target="_blank" rel="noopener">Open</a>
+        <a id="downloadUrlBtn" class="btn" download="playlist.m3u8">Download</a>
+      </div>
+    </section>
+
+    <!-- Explorer Tabs -->
+    <section class="panel">
+      <div class="tabs">
+        <button class="tab active" data-tab="live">📡 Live TV</button>
+        <button class="tab" data-tab="vod">🎬 VOD Movies</button>
+        <button class="tab" data-tab="series">📺 Series</button>
+        <button class="tab" data-tab="proxies">🛰 Geonode Proxies</button>
+      </div>
+
+      <!-- Live Tab -->
+      <div id="tab-live">
+        <div class="toolbar">
+          <input id="liveSearch" placeholder="Search live channels or groups..." />
+          <select id="liveGroup"><option value="">All Groups</option></select>
+          <label class="toggle"><input type="checkbox" id="liveHd" /> HD</label>
+          <button id="refreshLiveBtn" class="btn-sm">Refresh</button>
+        </div>
+        <div id="liveGrid" class="grid"><div class="empty">Waiting for portal data...</div></div>
+      </div>
+
+      <!-- VOD Tab -->
+      <div id="tab-vod" class="hidden">
+        <div class="toolbar">
+          <input id="vodSearch" placeholder="Search movies..." />
+          <select id="vodCategory"><option value="*">All Categories</option></select>
+          <button id="vodLoadBtn" class="btn-primary btn-sm">Search VOD</button>
+          <button id="vodPrevBtn" class="btn-sm">← Prev</button>
+          <span class="pill" id="vodPagePill">Page 1</span>
+          <button id="vodNextBtn" class="btn-sm">Next →</button>
+        </div>
+        <div id="vodGrid" class="grid"><div class="empty">Click "Search VOD" or switch category to load movies.</div></div>
+      </div>
+
+      <!-- Series Tab -->
+      <div id="tab-series" class="hidden">
+        <div class="toolbar">
+          <input id="seriesSearch" placeholder="Search series..." />
+          <select id="seriesCategory"><option value="*">All Categories</option></select>
+          <button id="seriesLoadBtn" class="btn-primary btn-sm">Search Series</button>
+          <button id="seriesPrevBtn" class="btn-sm">← Prev</button>
+          <span class="pill" id="seriesPagePill">Page 1</span>
+          <button id="seriesNextBtn" class="btn-sm">Next →</button>
+        </div>
+        <div id="seriesGrid" class="grid"><div class="empty">Click "Search Series" to load shows.</div></div>
+      </div>
+
+      <!-- Proxies Tab -->
+      <div id="tab-proxies" class="hidden">
+        <div class="toolbar">
+          <select id="proxyProtoFilter">
+            <option value="http">HTTP</option>
+            <option value="socks5">SOCKS5</option>
+          </select>
+          <select id="proxyCountryFilter">
+            <option value="">All Countries</option>
+            <option value="US">US</option>
+            <option value="GB">GB</option>
+            <option value="DE">DE</option>
+            <option value="FR">FR</option>
+            <option value="NL">NL</option>
+            <option value="CA">CA</option>
+            <option value="IN">IN</option>
+            <option value="SG">SG</option>
+          </select>
+          <button id="proxyRefreshBtn" class="btn-primary btn-sm">Refresh Pool</button>
+          <span class="pill" id="proxyMetaPill">Source: Geonode API</span>
+        </div>
+        <p style="font-size:0.78rem;color:var(--muted);margin-bottom:12px;">
+          Pulls live public proxies from <code>proxylist.geonode.com/api/proxy-list</code> and caches them in Workers KV.
+          Outbound tunneling uses <code>cloudflare:sockets</code>; public proxies vary in reliability and Cloudflare blocks private/Cloudflare IP ranges.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Proxy</th>
+                <th>Protocol</th>
+                <th>Country</th>
+                <th>Anonymity</th>
+                <th>Uptime</th>
+                <th>Latency</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="proxyTableBody">
+              <tr><td colspan="7" class="empty">Click "Refresh Pool" to load Geonode proxies.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Generic Modal -->
+  <div class="modal-backdrop" id="modalBackdrop">
+    <div class="modal">
+      <div class="panel-title">
+        <h2 id="modalTitle">Details</h2>
+        <button id="modalCloseBtn" class="btn-sm">Close</button>
+      </div>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const BOOTSTRAP = ${safeBootstrap};
+    const state = {
+      apiKey: localStorage.getItem("stalker_api_key") || "",
+      portalId: "",
+      channels: [],
+      genres: [],
+      vodPage: 1,
+      seriesPage: 1,
+      portals: [],
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function toast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function authHeaders() {
+      const h = {};
+      if (state.apiKey) h["X-API-Key"] = state.apiKey;
+      return h;
+    }
+
+    function apiUrl(path, params = {}) {
+      const u = new URL(path, window.location.origin);
+      if (state.portalId) u.searchParams.set("portal", state.portalId);
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, String(v));
+      }
+      return u.toString();
+    }
+
+    async function apiFetch(path, params = {}, options = {}) {
+      const res = await fetch(apiUrl(path, params), {
+        ...options,
+        headers: { ...authHeaders(), ...(options.headers || {}) },
+      });
+      if (res.status === 401) {
+        $("authBanner").classList.add("show");
+        setStatus("err", "Auth Required");
+        throw new Error("Unauthorized — enter API Key");
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    function setStatus(kind, text) {
+      const dot = $("statusDot");
+      dot.className = "dot" + (kind === "err" ? " err" : kind === "warn" ? " warn" : "");
+      $("statusText").textContent = text;
+    }
+
+    function updateBuilderUrl() {
+      const type = $("bType").value;
+      const pathMap = { live: "/playlist.m3u8", vod: "/vod.m3u8", series: "/series.m3u8", all: "/all.m3u8" };
+      const u = new URL(pathMap[type] || "/playlist.m3u8", window.location.origin);
+      if (state.portalId) u.searchParams.set("portal", state.portalId);
+      if (state.apiKey) u.searchParams.set("key", state.apiKey);
+      const set = (k, v) => { if (v) u.searchParams.set(k, v); };
+      set("group", $("bGroup").value.trim());
+      set("exclude", $("bExclude").value.trim());
+      set("search", $("bSearch").value.trim());
+      set("regex", $("bRegex").value.trim());
+      if ($("bSort").value !== "default") u.searchParams.set("sort", $("bSort").value);
+      if ($("bStreamMode").value === "proxy") u.searchParams.set("stream_mode", "proxy");
+      set("proxy", $("bProxy").value);
+      set("proxy_country", $("bProxyCountry").value);
+      set("ua", $("bUaPreset").value);
+      set("limit", $("bLimit").value.trim());
+      if ($("bHdOnly").checked) u.searchParams.set("hd", "1");
+      if (!$("bInfo").checked) u.searchParams.set("info", "0");
+
+      const finalUrl = u.toString();
+      $("generatedUrl").value = finalUrl;
+      $("openUrlBtn").href = finalUrl;
+      $("downloadUrlBtn").href = finalUrl;
+      $("downloadUrlBtn").download = type + ".m3u8";
+    }
+
+    async function loadPortals() {
+      try {
+        const data = await apiFetch("/api/portals");
+        state.portals = data.portals || [];
+        const sel = $("portalSelect");
+        sel.innerHTML = "";
+        if (state.portals.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "No portals configured";
+          sel.appendChild(opt);
+          return;
+        }
+        state.portals.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = p.name + " (" + p.host + ")";
+          sel.appendChild(opt);
+        });
+        if (!state.portalId || !state.portals.some((p) => p.id === state.portalId)) {
+          state.portalId = state.portals[0].id;
+        }
+        sel.value = state.portalId;
+      } catch (e) {
+        console.warn("Portals load error:", e);
+      }
+    }
+
+    async function loadStatusAndChannels(forceRefresh = false) {
+      try {
+        setStatus("warn", "Syncing...");
+        const [status, chData] = await Promise.all([
+          apiFetch("/api/status", forceRefresh ? { refresh: "1" } : {}),
+          apiFetch("/api/channels", forceRefresh ? { refresh: "1" } : {}),
+        ]);
+        $("authBanner").classList.remove("show");
+        setStatus("ok", "Online • " + (status.cached ? "KV HIT" : "LIVE"));
+        $("statPortal").textContent = (status.portal?.name || "—") + " • " + (status.portal?.host || "");
+        $("statChannels").textContent = String(chData.total ?? 0);
+        $("statExpires").textContent = status.accountInfo?.end_date || "Unknown";
+        const maxConn = status.maxOnline ?? "Unknown";
+        $("statTariff").textContent = (status.accountInfo?.tariff_plan || "Standard") + " / " + maxConn;
+        $("statCacheProxy").textContent = (chData.cached ? "KV HIT" : "MISS") + " • " + (status.usedProxy ? "PROXY" : "DIRECT");
+
+        state.channels = chData.channels || [];
+        state.genres = chData.genres || [];
+        const groupSel = $("liveGroup");
+        const prev = groupSel.value;
+        groupSel.innerHTML = '<option value="">All Groups (' + state.genres.length + ')</option>';
+        state.genres.forEach((g) => {
+          const opt = document.createElement("option");
+          opt.value = g.title;
+          opt.textContent = g.title;
+          groupSel.appendChild(opt);
+        });
+        groupSel.value = prev;
+        renderLiveChannels();
+      } catch (err) {
+        setStatus("err", "Error");
+        $("liveGrid").innerHTML = '<div class="empty">' + escapeHtml(err.message) + "</div>";
+      }
+    }
+
+    function fallbackIcon(letter) {
+      return "data:image/svg+xml," + encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="12" fill="#1e293b"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#22d3ee" font-family="monospace" font-size="22" font-weight="700">' +
+        (letter || "TV").slice(0, 2).toUpperCase() + "</text></svg>"
+      );
+    }
+
+    function streamLink(ch) {
+      const u = new URL("/" + encodeURIComponent(ch.streamId) + ".m3u8", window.location.origin);
+      if (state.portalId) u.searchParams.set("portal", state.portalId);
+      if (state.apiKey) u.searchParams.set("key", state.apiKey);
+      if ($("bStreamMode").value === "proxy") u.searchParams.set("mode", "proxy");
+      if ($("bProxy").value) u.searchParams.set("proxy", $("bProxy").value);
+      return u.toString();
+    }
+
+    function renderLiveChannels() {
+      const q = $("liveSearch").value.trim().toLowerCase();
+      const g = $("liveGroup").value;
+      const hd = $("liveHd").checked;
+
+      const filtered = state.channels.filter((ch) => {
+        if (g && ch.groupTitle !== g) return false;
+        if (hd && !ch.hd) return false;
+        if (q && !ch.name.toLowerCase().includes(q) && !ch.groupTitle.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const grid = $("liveGrid");
+      if (filtered.length === 0) {
+        grid.innerHTML = '<div class="empty">No channels match your filter.</div>';
+        return;
+      }
+
+      const slice = filtered.slice(0, 120);
+      grid.innerHTML = "";
+      slice.forEach((ch) => {
+        const card = document.createElement("div");
+        card.className = "item-card";
+        const url = streamLink(ch);
+        card.innerHTML =
+          '<div class="item-head">' +
+            '<img class="thumb" loading="lazy" alt="" src="' + escapeHtml(ch.logo || fallbackIcon(ch.name)) + '" />' +
+            '<div class="item-meta">' +
+              '<div class="item-name">' + escapeHtml(ch.name) + '</div>' +
+              '<div class="item-sub"><span>' + escapeHtml(ch.groupTitle) + '</span>' +
+                (ch.hd ? '<span class="badge">HD</span>' : "") +
+                (ch.archive ? '<span class="badge green">CATCHUP</span>' : "") +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="item-actions">' +
+            '<button class="btn-sm btn-primary" data-copy="' + escapeHtml(url) + '">Copy URL</button>' +
+            '<a class="btn btn-sm" href="' + escapeHtml(url) + '" target="_blank" rel="noopener">Open</a>' +
+            '<button class="btn-sm" data-epg="' + escapeHtml(ch.id) + '" data-epg-name="' + escapeHtml(ch.name) + '">EPG</button>' +
+          '</div>';
+        const img = card.querySelector("img");
+        img.onerror = () => { img.onerror = null; img.src = fallbackIcon(ch.name); };
+        grid.appendChild(card);
+      });
+
+      if (filtered.length > slice.length) {
+        const more = document.createElement("div");
+        more.className = "empty";
+        more.style.gridColumn = "1 / -1";
+        more.textContent = "Showing " + slice.length + " of " + filtered.length + " channels. Narrow your search to see more.";
+        grid.appendChild(more);
+      }
+    }
+
+    async function loadVod(type, page) {
+      const prefix = type === "series" ? "series" : "vod";
+      const grid = $(prefix + "Grid");
+      grid.innerHTML = '<div class="empty">Loading ' + type + '...</div>';
+      try {
+        const data = await apiFetch("/api/" + prefix, {
+          category: $(prefix + "Category").value || "*",
+          search: $(prefix + "Search").value.trim(),
+          page,
+        });
+        if (type === "series") state.seriesPage = data.page || 1;
+        else state.vodPage = data.page || 1;
+        $(prefix + "PagePill").textContent = "Page " + (data.page || 1) + " / " + Math.max(1, Math.ceil((data.totalItems || 0) / 14));
+
+        const catSel = $(prefix + "Category");
+        if (catSel.options.length <= 1 && Array.isArray(data.categories)) {
+          data.categories.forEach((c) => {
+            const opt = document.createElement("option");
+            opt.value = c.id;
+            opt.textContent = c.title;
+            catSel.appendChild(opt);
+          });
+        }
+
+        const items = data.items || [];
+        if (items.length === 0) {
+          grid.innerHTML = '<div class="empty">No ' + type + ' found.</div>';
+          return;
+        }
+        grid.innerHTML = "";
+        items.forEach((item) => {
+          const card = document.createElement("div");
+          card.className = "item-card";
+          const streamUrl = (() => {
+            const u = new URL("/stream/" + type + "/" + encodeURIComponent(item.id) + ".mp4", window.location.origin);
+            u.searchParams.set("type", type);
+            u.searchParams.set("cmd", item.cmd || item.id);
+            if (state.portalId) u.searchParams.set("portal", state.portalId);
+            if (state.apiKey) u.searchParams.set("key", state.apiKey);
+            if ($("bStreamMode").value === "proxy") u.searchParams.set("mode", "proxy");
+            return u.toString();
+          })();
+
+          card.innerHTML =
+            '<div class="item-head">' +
+              '<img class="thumb poster" loading="lazy" alt="" src="' + escapeHtml(item.logo || fallbackIcon(item.name)) + '" />' +
+              '<div class="item-meta">' +
+                '<div class="item-name">' + escapeHtml(item.name) + '</div>' +
+                '<div class="item-sub">' +
+                  (item.year ? '<span class="badge violet">' + escapeHtml(item.year) + '</span>' : "") +
+                  (item.rating ? '<span class="badge amber">★ ' + escapeHtml(item.rating) + '</span>' : "") +
+                  (item.hd ? '<span class="badge">HD</span>' : "") +
+                '</div>' +
+                '<div class="item-sub">' + escapeHtml(item.groupTitle || "") + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="item-actions">' +
+              (type === "series"
+                ? '<button class="btn-sm btn-primary" data-episodes="' + escapeHtml(item.id) + '" data-title="' + escapeHtml(item.name) + '">Episodes</button>'
+                : '<button class="btn-sm btn-primary" data-copy="' + escapeHtml(streamUrl) + '">Copy URL</button><a class="btn btn-sm" href="' + escapeHtml(streamUrl) + '" target="_blank" rel="noopener">Open</a>') +
+            '</div>';
+          const img = card.querySelector("img");
+          img.onerror = () => { img.onerror = null; img.src = fallbackIcon(item.name); };
+          grid.appendChild(card);
+        });
+      } catch (err) {
+        grid.innerHTML = '<div class="empty">' + escapeHtml(err.message) + "</div>";
+      }
+    }
+
+    async function loadProxies(refresh = false) {
+      const tbody = $("proxyTableBody");
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">Fetching Geonode proxy list...</td></tr>';
+      try {
+        const data = await apiFetch("/api/proxies", {
+          protocol: $("proxyProtoFilter").value,
+          country: $("proxyCountryFilter").value,
+          refresh: refresh ? "1" : "",
+        });
+        $("proxyMetaPill").textContent = (data.count || 0) + " proxies • " + (data.cached ? "KV HIT" : "FRESH");
+        const proxies = data.proxies || [];
+        if (proxies.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="7" class="empty">No matching proxies returned by Geonode.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = "";
+        proxies.slice(0, 40).forEach((p) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML =
+            "<td>" + escapeHtml(p.ip + ":" + p.port) + "</td>" +
+            '<td><span class="badge">' + escapeHtml(p.protocol.toUpperCase()) + "</span></td>" +
+            "<td>" + escapeHtml(p.country + (p.city ? " · " + p.city : "")) + "</td>" +
+            "<td>" + escapeHtml(p.anonymityLevel) + "</td>" +
+            '<td><span class="badge ' + (p.upTime >= 85 ? "green" : "amber") + '">' + escapeHtml(p.upTime + "%") + "</span></td>" +
+            "<td>" + escapeHtml((p.responseTime || p.latency || "?") + " ms") + "</td>" +
+            '<td><button class="btn-sm" data-test-proxy="' + escapeHtml(p.ip + ":" + p.port) + '" data-test-proto="' + escapeHtml(p.protocol) + '">Test</button></td>';
+          tbody.appendChild(tr);
+        });
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">' + escapeHtml(err.message) + "</td></tr>";
+      }
+    }
+
+    function openModal(title, html) {
+      $("modalTitle").textContent = title;
+      $("modalBody").innerHTML = html;
+      $("modalBackdrop").classList.add("open");
+    }
+
+    function closeModal() {
+      $("modalBackdrop").classList.remove("open");
+    }
+
+    async function showEpg(channelId, name) {
+      openModal("EPG • " + name, '<div class="empty">Loading program guide...</div>');
+      try {
+        const data = await apiFetch("/api/epg", { ch_id: channelId });
+        const programs = data.programs || [];
+        if (programs.length === 0) {
+          $("modalBody").innerHTML = '<div class="empty">No EPG data returned by portal.</div>';
+          return;
+        }
+        $("modalBody").innerHTML = programs.map((p) =>
+          '<div style="padding:10px 0;border-bottom:1px solid rgba(148,163,184,0.14);">' +
+            '<div style="font-family:var(--mono);font-size:0.75rem;color:var(--cyan);">' + escapeHtml((p.time || "") + " → " + (p.time_to || "")) + '</div>' +
+            '<div style="font-weight:700;">' + escapeHtml(p.name || "Untitled") + '</div>' +
+            (p.descr ? '<div style="font-size:0.8rem;color:var(--muted);">' + escapeHtml(p.descr) + '</div>' : "") +
+          '</div>'
+        ).join("");
+      } catch (err) {
+        $("modalBody").innerHTML = '<div class="empty">' + escapeHtml(err.message) + '</div>';
+      }
+    }
+
+    async function showEpisodes(seriesId, title) {
+      openModal("Episodes • " + title, '<div class="empty">Loading seasons & episodes...</div>');
+      try {
+        const data = await apiFetch("/api/series/episodes", { id: seriesId });
+        const eps = data.episodes || [];
+        if (eps.length === 0) {
+          $("modalBody").innerHTML = '<div class="empty">No episodes found for this series.</div>';
+          return;
+        }
+        $("modalBody").innerHTML = eps.map((ep) => {
+          const u = new URL("/stream/series/" + encodeURIComponent(ep.id) + ".mp4", window.location.origin);
+          u.searchParams.set("type", "series");
+          u.searchParams.set("cmd", ep.cmd);
+          u.searchParams.set("episode", String(ep.seriesNumber));
+          if (state.portalId) u.searchParams.set("portal", state.portalId);
+          if (state.apiKey) u.searchParams.set("key", state.apiKey);
+          return '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(148,163,184,0.14);">' +
+            '<span>' + escapeHtml(ep.name) + '</span>' +
+            '<div style="display:flex;gap:6px;">' +
+              '<button class="btn-sm btn-primary" data-copy="' + escapeHtml(u.toString()) + '">Copy</button>' +
+              '<a class="btn btn-sm" href="' + escapeHtml(u.toString()) + '" target="_blank" rel="noopener">Open</a>' +
+            '</div></div>';
+        }).join("");
+      } catch (err) {
+        $("modalBody").innerHTML = '<div class="empty">' + escapeHtml(err.message) + '</div>';
+      }
+    }
+
+    function openAddPortalModal() {
+      openModal("Add KV Portal Profile",
+        '<form id="portalForm" style="display:grid;gap:10px;">' +
+          '<div class="field"><label>ID (slug)</label><input name="id" required placeholder="e.g. sports-eu" /></div>' +
+          '<div class="field"><label>Display Name</label><input name="name" required placeholder="e.g. Sports EU Portal" /></div>' +
+          '<div class="field"><label>Portal Host</label><input name="host" required placeholder="example.com:8080" /></div>' +
+          '<div class="field"><label>MAC Address</label><input name="mac" required placeholder="00:1A:79:XX:XX:XX" /></div>' +
+          '<div class="field"><label>Serial Number</label><input name="serial" placeholder="Optional" /></div>' +
+          '<div class="field"><label>Device ID</label><input name="deviceId" placeholder="Optional" /></div>' +
+          '<div class="field"><label>STB Type</label><input name="stbType" value="MAG250" /></div>' +
+          '<div class="field"><label>Protocol</label><select name="protocol"><option value="http">http</option><option value="https">https</option></select></div>' +
+          '<button type="submit" class="btn-primary">Save Portal to KV</button>' +
+        '</form>'
+      );
+      $("portalForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const body = Object.fromEntries(fd.entries());
+        try {
+          await apiFetch("/api/portals", {}, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          toast("Portal saved to KV!");
+          closeModal();
+          await loadPortals();
+          state.portalId = String(body.id).toLowerCase();
+          $("portalSelect").value = state.portalId;
+          updateBuilderUrl();
+          await loadStatusAndChannels(true);
+        } catch (err) {
+          toast("Error: " + err.message);
+        }
+      });
+    }
+
+    // Wire events
+    document.addEventListener("click", async (e) => {
+      const copyBtn = e.target.closest("[data-copy]");
+      if (copyBtn) {
+        await navigator.clipboard.writeText(copyBtn.getAttribute("data-copy"));
+        toast("Stream URL copied!");
+        return;
+      }
+      const epgBtn = e.target.closest("[data-epg]");
+      if (epgBtn) {
+        showEpg(epgBtn.getAttribute("data-epg"), epgBtn.getAttribute("data-epg-name"));
+        return;
+      }
+      const epBtn = e.target.closest("[data-episodes]");
+      if (epBtn) {
+        showEpisodes(epBtn.getAttribute("data-episodes"), epBtn.getAttribute("data-title"));
+        return;
+      }
+      const testBtn = e.target.closest("[data-test-proxy]");
+      if (testBtn) {
+        const hp = testBtn.getAttribute("data-test-proxy").split(":");
+        const proto = testBtn.getAttribute("data-test-proto");
+        testBtn.textContent = "...";
+        try {
+          const res = await apiFetch("/api/proxies/test", { ip: hp[0], port: hp[1], protocol: proto });
+          toast(res.ok ? ("Proxy OK • " + res.durationMs + "ms (HTTP " + res.status + ")") : ("Proxy FAIL: " + res.error));
+          testBtn.textContent = res.ok ? res.durationMs + "ms" : "FAIL";
+        } catch (err) {
+          toast("Test error: " + err.message);
+          testBtn.textContent = "ERR";
+        }
+      }
+    });
+
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.getAttribute("data-tab");
+        ["live", "vod", "series", "proxies"].forEach((t) => {
+          $("tab-" + t).classList.toggle("hidden", t !== tab);
+        });
+        if (tab === "proxies" && $("proxyTableBody").querySelectorAll("tr").length <= 1) {
+          loadProxies(false);
+        }
+      });
+    });
+
+    ["bType", "bGroup", "bExclude", "bSearch", "bRegex", "bSort", "bStreamMode", "bProxy", "bProxyCountry", "bUaPreset", "bLimit", "bHdOnly", "bInfo"].forEach((id) => {
+      $(id).addEventListener("input", updateBuilderUrl);
+      $(id).addEventListener("change", updateBuilderUrl);
+    });
+
+    $("copyUrlBtn").addEventListener("click", async () => {
+      await navigator.clipboard.writeText($("generatedUrl").value);
+      toast("Playlist URL copied!");
+    });
+
+    $("portalSelect").addEventListener("change", () => {
+      state.portalId = $("portalSelect").value;
+      updateBuilderUrl();
+      loadStatusAndChannels(false);
+    });
+
+    $("addPortalBtn").addEventListener("click", openAddPortalModal);
+    $("modalCloseBtn").addEventListener("click", closeModal);
+    $("modalBackdrop").addEventListener("click", (e) => { if (e.target === $("modalBackdrop")) closeModal(); });
+
+    $("purgeCacheBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/cache/purge", {}, { method: "POST" });
+        toast("Purged " + (res.deleted ?? 0) + " cached entries");
+        loadStatusAndChannels(true);
+      } catch (err) {
+        toast("Purge failed: " + err.message);
+      }
+    });
+
+    $("saveApiKeyBtn").addEventListener("click", () => {
+      state.apiKey = $("apiKeyInput").value.trim();
+      localStorage.setItem("stalker_api_key", state.apiKey);
+      updateBuilderUrl();
+      loadPortals().then(() => loadStatusAndChannels(false));
+    });
+
+    $("liveSearch").addEventListener("input", renderLiveChannels);
+    $("liveGroup").addEventListener("change", renderLiveChannels);
+    $("liveHd").addEventListener("change", renderLiveChannels);
+    $("refreshLiveBtn").addEventListener("click", () => loadStatusAndChannels(true));
+
+    $("vodLoadBtn").addEventListener("click", () => loadVod("vod", 1));
+    $("vodCategory").addEventListener("change", () => loadVod("vod", 1));
+    $("vodPrevBtn").addEventListener("click", () => loadVod("vod", Math.max(1, state.vodPage - 1)));
+    $("vodNextBtn").addEventListener("click", () => loadVod("vod", state.vodPage + 1));
+
+    $("seriesLoadBtn").addEventListener("click", () => loadVod("series", 1));
+    $("seriesCategory").addEventListener("change", () => loadVod("series", 1));
+    $("seriesPrevBtn").addEventListener("click", () => loadVod("series", Math.max(1, state.seriesPage - 1)));
+    $("seriesNextBtn").addEventListener("click", () => loadVod("series", state.seriesPage + 1));
+
+    $("proxyRefreshBtn").addEventListener("click", () => loadProxies(true));
+    $("proxyProtoFilter").addEventListener("change", () => loadProxies(false));
+    $("proxyCountryFilter").addEventListener("change", () => loadProxies(false));
+
+    // Apply defaults from Worker env
+    $("bStreamMode").value = BOOTSTRAP.defaultStreamMode || "redirect";
+    if (BOOTSTRAP.defaultProxyEnabled) $("bProxy").value = "1";
+    if (BOOTSTRAP.defaultProxyCountry) $("bProxyCountry").value = BOOTSTRAP.defaultProxyCountry;
+    if (BOOTSTRAP.defaultProxyProtocol) $("proxyProtoFilter").value = BOOTSTRAP.defaultProxyProtocol;
+    if (BOOTSTRAP.authRequired && !state.apiKey) $("authBanner").classList.add("show");
+    if (state.apiKey) $("apiKeyInput").value = state.apiKey;
+
+    updateBuilderUrl();
+    loadPortals().then(() => loadStatusAndChannels(false));
+  </script>
+</body>
+</html>`;
+}

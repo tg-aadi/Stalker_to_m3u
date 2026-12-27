@@ -1,0 +1,199 @@
+export interface PortalConfig {
+  id: string;
+  name: string;
+  host: string;
+  protocol: "http" | "https";
+  mac: string;
+  serial: string;
+  deviceId: string;
+  deviceId2: string;
+  stbType: string;
+  apiSignature: string;
+  userAgent: string;
+  hwVersion?: string;
+  hwVersion2?: string;
+  /** Optional portal-specific proxy override */
+  useProxy?: boolean;
+  proxyCountry?: string;
+  proxyProtocol?: ProxyProtocol;
+}
+
+export interface SafePortalSummary {
+  id: string;
+  name: string;
+  host: string;
+  protocol: "http" | "https";
+  macMasked: string;
+  stbType: string;
+  source: "default" | "env" | "kv" | "query";
+}
+
+export interface StalkerProfile {
+  ip?: string;
+  created?: string;
+  login?: string;
+  name?: string;
+  phone?: string;
+  status?: number | string;
+  storages?: Record<string, { max_online?: number | string; [key: string]: unknown }>;
+  [key: string]: unknown;
+}
+
+export interface StalkerAccountInfo {
+  end_date?: string;
+  tariff_plan?: string;
+  mac?: string;
+  fname?: string;
+  phone?: string;
+  [key: string]: unknown;
+}
+
+export interface StalkerSession {
+  token: string;
+  profile: StalkerProfile;
+  accountInfo: StalkerAccountInfo;
+  obtainedAt: number;
+  cached: boolean;
+  usedProxy?: string | null;
+}
+
+export interface Genre {
+  id: string;
+  title: string;
+  alias?: string;
+  censored?: number;
+}
+
+export interface Channel {
+  id: string;
+  name: string;
+  cmd: string;
+  streamId: string;
+  tvgId: string;
+  genreId: string;
+  groupTitle: string;
+  logo: string;
+  number?: string;
+  hd?: boolean;
+  archive?: boolean;
+}
+
+export interface VodCategory {
+  id: string;
+  title: string;
+  alias?: string;
+  censored?: number;
+}
+
+export interface VodItem {
+  id: string;
+  name: string;
+  cmd: string;
+  categoryId: string;
+  groupTitle: string;
+  logo: string;
+  year?: string;
+  rating?: string;
+  duration?: string;
+  description?: string;
+  genres?: string;
+  director?: string;
+  actors?: string;
+  hd?: boolean;
+  isSeries?: boolean;
+}
+
+export interface SeriesEpisode {
+  id: string;
+  seriesNumber: number;
+  seasonNumber: number;
+  name: string;
+  cmd: string;
+  categoryId: string;
+  groupTitle: string;
+  logo: string;
+}
+
+export interface EpgProgram {
+  id?: string;
+  ch_id?: string;
+  name?: string;
+  descr?: string;
+  time?: string;
+  time_to?: string;
+  start_timestamp?: number;
+  stop_timestamp?: number;
+  duration?: number;
+}
+
+export type ProxyProtocol = "http" | "https" | "socks5" | "socks4";
+
+export interface ProxyNode {
+  id: string;
+  ip: string;
+  port: number;
+  protocol: ProxyProtocol;
+  protocols: ProxyProtocol[];
+  country: string;
+  city: string;
+  anonymityLevel: string;
+  latency: number;
+  responseTime: number;
+  speed: number;
+  upTime: number;
+  lastChecked: number;
+  isp?: string;
+  org?: string;
+}
+
+export interface ProxyFetchOptions {
+  enabled: boolean;
+  apiUrl: string;
+  protocol: ProxyProtocol;
+  country: string;
+  minUptime: number;
+  maxAttempts: number;
+  timeoutMs: number;
+  cacheTtl: number;
+  fallbackDirect: boolean;
+}
+
+export interface ProxyFetchResult {
+  response: Response;
+  usedProxy: string | null;
+  attempts: Array<{ target: string; ok: boolean; status?: number; error?: string; durationMs: number }>;
+}
+
+export interface PlaylistOptions {
+  type: "live" | "vod" | "series" | "all";
+  group?: string;
+  excludeGroup?: string;
+  search?: string;
+  regex?: string;
+  sort?: "default" | "name_asc" | "name_desc" | "group" | "number";
+  limit?: number;
+  hdOnly?: boolean;
+  includeInfo?: boolean;
+  userAgent?: string;
+  streamMode: "redirect" | "proxy";
+  useProxy?: boolean;
+  proxyCountry?: string;
+  portalId?: string;
+  apiKey?: string;
+  /** Query-string credentials forwarded onto generated stream URLs if query auth was used */
+  queryCreds?: Record<string, string>;
+}
+
+export interface AppSecrets {
+  API_KEY?: string;
+  STALKER_HOST?: string;
+  STALKER_MAC?: string;
+  STALKER_SERIAL?: string;
+  STALKER_DEVICE_ID?: string;
+  STALKER_DEVICE_ID_2?: string;
+  PORTALS_JSON?: string;
+}
+
+export type AppEnv = {
+  [K in keyof Env]: Env[K] extends string ? string : Env[K];
+} & AppSecrets;

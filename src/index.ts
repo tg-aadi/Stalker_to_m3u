@@ -1,0 +1,554 @@
+import { cacheDeletePrefix, portalCachePrefix } from "./cache";
+import {
+  deleteKvPortal,
+  getPortalCacheKey,
+  loadAllPortals,
+  parseBool,
+  resolvePortalConfig,
+  resolveProxyOptions,
+  saveKvPortal,
+  toSafePortalSummary,
+  verifyApiKey,
+} from "./config";
+import { renderDashboardHtml } from "./dashboard";
+import { createRequestLogger } from "./logger";
+import { generateM3U } from "./m3u";
+import { fetchThroughProxy, getProxyPool } from "./proxy";
+import {
+  createStreamLink,
+  getChannels,
+  getSeriesEpisodes,
+  getSession,
+  getShortEpg,
+  getVodList,
+  invalidateSession,
+} from "./stalker";
+import { CORS_HEADERS, proxyMediaStream, withCors } from "./stream";
+import type { AppEnv, PlaylistOptions, PortalConfig, ProxyProtocol, SeriesEpisode, VodItem } from "./types";
+
+function jsonResponse(body: unknown, status = 200, extraHeaders?: HeadersInit): Response {
+  const headers = withCors({ "Content-Type": "application/json; charset=utf-8", ...extraHeaders });
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function parsePlaylistOptions(url: URL, env: AppEnv, type: PlaylistOptions["type"], queryCreds: Record<string, string>): PlaylistOptions {
+  const defaultStreamMode = env.DEFAULT_STREAM_MODE === "proxy" ? "proxy" : "redirect";
+  const qStreamMode = (url.searchParams.get("stream_mode") || url.searchParams.get("mode") || "").toLowerCase();
+  const streamMode: "redirect" | "proxy" =
+    qStreamMode === "proxy" ? "proxy" : qStreamMode === "redirect" ? "redirect" : defaultStreamMode;
+
+  const qSort = (url.searchParams.get("sort") || "default").toLowerCase();
+  const sort: PlaylistOptions["sort"] =
+    qSort === "name_asc" || qSort === "name_desc" || qSort === "group" || qSort === "number" ? qSort : "default";
+
+  const limitRaw = url.searchParams.get("limit");
+  const limit = limitRaw ? Math.max(1, Number.parseInt(limitRaw, 10) || 0) : undefined;
+
+  const qProxy = url.searchParams.get("proxy");
+  const useProxy = qProxy !== null ? parseBool(qProxy, false) : undefined;
+
+  return {
+    type,
+    group: url.searchParams.get("group") || undefined,
+    excludeGroup: url.searchParams.get("exclude") || undefined,
+    search: url.searchParams.get("search") || undefined,
+    regex: url.searchParams.get("regex") || undefined,
+    sort,
+    limit,
+    hdOnly: parseBool(url.searchParams.get("hd"), false),
+    includeInfo: parseBool(url.searchParams.get("info"), parseBool(env.SHOW_INFO_GROUP, true)),
+    userAgent: url.searchParams.get("ua") || undefined,
+    streamMode,
+    useProxy,
+    proxyCountry: url.searchParams.get("proxy_country")?.toUpperCase() || undefined,
+    portalId: url.searchParams.get("portal") || undefined,
+    apiKey: url.searchParams.get("key") || url.searchParams.get("apikey") || undefined,
+    queryCreds: Object.keys(queryCreds).length > 0 ? queryCreds : undefined,
+  };
+}
+
+function getPassthroughParams(url: URL): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of ["portal", "key", "proxy", "proxy_country", "proxy_protocol", "ua", "host", "mac", "serial", "device_id", "device_id_2", "stb_type", "protocol"]) {
+    const val = url.searchParams.get(key);
+    if (val) out[key] = val;
+  }
+  return out;
+}
+
+async function resolveSessionWithRetry(
+  env: AppEnv,
+  ctx: ExecutionContext,
+  portal: PortalConfig,
+  portalKey: string,
+  proxyOpts: ReturnType<typeof resolveProxyOptions>,
+  forceRefresh: boolean,
+  logger: ReturnType<typeof createRequestLogger>
+) {
+  return getSession(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
+}
+
+async function handleVodOrLiveStream(
+  request: Request,
+  env: AppEnv,
+  ctx: ExecutionContext,
+  url: URL,
+  portal: PortalConfig,
+  portalKey: string,
+  logger: ReturnType<typeof createRequestLogger>,
+  opts: { kind: "itv" | "vod" | "series"; idOrCmd: string; episode?: number }
+): Promise<Response> {
+  const proxyOpts = resolveProxyOptions(env, url, portal);
+  const customUa = url.searchParams.get("ua") || portal.userAgent;
+  const modeParam = (url.searchParams.get("mode") || url.searchParams.get("stream_mode") || "").toLowerCase();
+  const streamMode = modeParam === "proxy" ? "proxy" : modeParam === "redirect" ? "redirect" : env.DEFAULT_STREAM_MODE === "proxy" ? "proxy" : "redirect";
+
+  let session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, false, logger);
+  let streamUrl = "";
+  const linkOpts = { type: opts.kind, idOrCmd: opts.idOrCmd, episode: opts.episode };
+  try {
+    streamUrl = await createStreamLink(env, ctx, portal, session.token, proxyOpts, linkOpts, logger);
+  } catch (err) {
+    logger.warn("create_link_retry_after_refresh", { error: err instanceof Error ? err.message : String(err) });
+  }
+
+  // Retry once with a fresh token if cached session expired
+  if (!streamUrl && session.cached) {
+    await invalidateSession(env, portalKey);
+    session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, true, logger);
+    streamUrl = await createStreamLink(env, ctx, portal, session.token, proxyOpts, linkOpts, logger);
+  }
+
+  if (!streamUrl) {
+    return jsonResponse({ error: "No stream URL returned by portal" }, 502);
+  }
+
+  if (streamMode === "proxy") {
+    return proxyMediaStream(env, ctx, request, streamUrl, {
+      userAgent: customUa,
+      referer: `${portal.protocol}://${portal.host}/stalker_portal/c/`,
+      proxyOpts,
+      passthroughParams: getPassthroughParams(url),
+      logger,
+    });
+  }
+
+  return new Response(null, {
+    status: 302,
+    headers: withCors({
+      Location: streamUrl,
+      "X-Used-Proxy": session.usedProxy || "DIRECT",
+    }),
+  });
+}
+
+async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const requestId = crypto.randomUUID().slice(0, 8);
+  const logger = createRequestLogger(requestId);
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  logger.info("request_received", { method: request.method, path });
+
+  // Public futuristic web dashboard at /
+  if ((path === "/" || path === "/index.html") && (request.method === "GET" || request.method === "HEAD")) {
+    const html = renderDashboardHtml({
+      authRequired: Boolean(env.API_KEY?.trim()),
+      defaultStreamMode: env.DEFAULT_STREAM_MODE === "proxy" ? "proxy" : "redirect",
+      defaultProxyEnabled: parseBool(env.PROXY_ENABLED, false),
+      defaultProxyProtocol: env.PROXY_PROTOCOL || "http",
+      defaultProxyCountry: (env.PROXY_COUNTRY || "").toUpperCase(),
+      proxyApiUrl: env.PROXY_API_URL || "https://proxylist.geonode.com/api/proxy-list",
+      allowQueryCredentials: parseBool(env.ALLOW_QUERY_CREDENTIALS, true),
+    });
+    return new Response(html, {
+      headers: withCors({
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      }),
+    });
+  }
+
+  // Public health check
+  if (path === "/health" || path === "/api/health") {
+    return jsonResponse({
+      ok: true,
+      service: "stalker-to-m3u",
+      version: "2.0.0",
+      authEnabled: Boolean(env.API_KEY?.trim()),
+      kvBound: Boolean(env.STALKER_KV),
+      proxyEnabled: parseBool(env.PROXY_ENABLED, false),
+      proxySource: env.PROXY_API_URL || "https://proxylist.geonode.com/api/proxy-list",
+      ts: new Date().toISOString(),
+    });
+  }
+
+  // Placeholder stream for Portal | Info entries
+  if (path === "/info.m3u8") {
+    return new Response("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ENDLIST\n", {
+      headers: withCors({ "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8" }),
+    });
+  }
+
+  // Verify API key for all remaining routes when API_KEY secret is set
+  const authorized = await verifyApiKey(request, url, env);
+  if (!authorized) {
+    return jsonResponse({ error: "Unauthorized: valid API key required (?key= or X-API-Key header)" }, 401);
+  }
+
+  // Portal management routes
+  if (path === "/api/portals") {
+    if (request.method === "GET") {
+      const all = await loadAllPortals(env);
+      return jsonResponse({
+        portals: all.map((entry) => toSafePortalSummary(entry.portal, entry.source)),
+      });
+    }
+    if (request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as Partial<PortalConfig> | null;
+      if (!body || !body.host || !body.mac) {
+        return jsonResponse({ error: "Both host and mac are required" }, 400);
+      }
+      const saved = await saveKvPortal(env, body);
+      return jsonResponse({ ok: true, portal: toSafePortalSummary(saved, "kv") }, 201);
+    }
+    if (request.method === "DELETE") {
+      const id = url.searchParams.get("id")?.trim();
+      if (!id) return jsonResponse({ error: "Missing portal id" }, 400);
+      const removed = await deleteKvPortal(env, id);
+      return jsonResponse({ ok: removed, id });
+    }
+    return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+
+  // Geonode proxy pool inspection & live test routes
+  if (path === "/api/proxies") {
+    const proxyOpts = resolveProxyOptions(env, url, null);
+    const refresh = parseBool(url.searchParams.get("refresh"), false);
+    const pool = await getProxyPool(env, ctx, proxyOpts, refresh, logger);
+    return jsonResponse({
+      count: pool.proxies.length,
+      cached: pool.cached,
+      sourceUrl: pool.sourceUrl,
+      proxies: pool.proxies,
+    });
+  }
+
+  if (path === "/api/proxies/test") {
+    const ip = url.searchParams.get("ip")?.trim();
+    const port = Number.parseInt(url.searchParams.get("port") || "", 10);
+    const protocol = (url.searchParams.get("protocol") || "http").toLowerCase() as ProxyProtocol;
+    if (!ip || !Number.isInteger(port) || port <= 0 || port > 65535) {
+      return jsonResponse({ error: "Valid ip and port query parameters are required" }, 400);
+    }
+    const testTarget = url.searchParams.get("target") || "http://httpbin.org/ip";
+    const start = Date.now();
+    try {
+      const resp = await fetchThroughProxy(
+        testTarget,
+        { method: "GET", headers: { "User-Agent": "Stalker-to-M3U-ProxyTest/2.0" } },
+        {
+          id: `${ip}:${port}`,
+          ip,
+          port,
+          protocol,
+          protocols: [protocol],
+          country: "??",
+          city: "",
+          anonymityLevel: "unknown",
+          latency: 0,
+          responseTime: 0,
+          speed: 0,
+          upTime: 0,
+          lastChecked: 0,
+        },
+        6000
+      );
+      const snippet = (await resp.text()).slice(0, 200);
+      return jsonResponse({
+        ok: resp.ok,
+        status: resp.status,
+        durationMs: Date.now() - start,
+        proxy: `${protocol}://${ip}:${port}`,
+        sample: snippet,
+      });
+    } catch (err) {
+      return jsonResponse({
+        ok: false,
+        durationMs: Date.now() - start,
+        proxy: `${protocol}://${ip}:${port}`,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // HLS segment / sub-playlist proxy endpoint
+  if (path === "/proxy/segment") {
+    const targetUrl = url.searchParams.get("u")?.trim();
+    if (!targetUrl) {
+      return jsonResponse({ error: "Missing ?u= target URL" }, 400);
+    }
+    const proxyOpts = resolveProxyOptions(env, url, null);
+    const ua = url.searchParams.get("ua") || env.DEFAULT_USER_AGENT || "VLC/3.0.20 LibVLC/3.0.20";
+    return proxyMediaStream(env, ctx, request, targetUrl, {
+      userAgent: ua,
+      proxyOpts,
+      passthroughParams: getPassthroughParams(url),
+      logger,
+    });
+  }
+
+  // Resolve portal credentials for all Stalker-backed routes
+  const resolved = await resolvePortalConfig(env, url);
+  if (!resolved.portal) {
+    return jsonResponse(
+      {
+        error: "No Stalker-Portal configured. Set STALKER_HOST & STALKER_MAC secrets, add a portal via POST /api/portals, or pass ?host=...&mac=...",
+      },
+      400
+    );
+  }
+  const portal = resolved.portal;
+  const portalKey = await getPortalCacheKey(portal);
+  const proxyOpts = resolveProxyOptions(env, url, portal);
+  const forceRefresh = parseBool(url.searchParams.get("refresh"), false);
+
+  // Cache purge endpoint
+  if (path === "/api/cache/purge" && request.method === "POST") {
+    const prefix = parseBool(url.searchParams.get("all"), false) ? "" : portalCachePrefix(portalKey);
+    const deleted = await cacheDeletePrefix(env, prefix);
+    return jsonResponse({ ok: true, deleted, scope: prefix || "all" });
+  }
+
+  // Portal status API
+  if (path === "/api/status") {
+    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
+    let maxOnline: string | number = "Unknown";
+    if (session.profile.storages && typeof session.profile.storages === "object") {
+      const first = Object.values(session.profile.storages)[0];
+      if (first && first.max_online !== undefined) maxOnline = first.max_online;
+    }
+    return jsonResponse({
+      portal: toSafePortalSummary(portal, resolved.source || "default"),
+      profile: {
+        ip: session.profile.ip,
+        created: session.profile.created,
+        login: session.profile.login,
+        status: session.profile.status,
+      },
+      accountInfo: {
+        end_date: session.accountInfo.end_date,
+        tariff_plan: session.accountInfo.tariff_plan,
+      },
+      maxOnline,
+      cached: session.cached,
+      usedProxy: session.usedProxy || null,
+      clientIp: request.headers.get("CF-Connecting-IP") || "Unknown",
+    });
+  }
+
+  // Live channels JSON API
+  if (path === "/api/channels") {
+    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
+    const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, forceRefresh, logger);
+    return jsonResponse(
+      {
+        total: bundle.channels.length,
+        cached: bundle.cached,
+        usedProxy: session.usedProxy || null,
+        genres: bundle.genres,
+        channels: bundle.channels,
+      },
+      200,
+      { "X-Cache-Status": bundle.cached ? "HIT" : "MISS" }
+    );
+  }
+
+  // VOD / Series JSON APIs
+  if (path === "/api/vod" || path === "/api/series") {
+    const kind: "vod" | "series" = path === "/api/series" ? "series" : "vod";
+    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
+    const data = await getVodList(
+      env,
+      ctx,
+      portal,
+      portalKey,
+      session.token,
+      proxyOpts,
+      {
+        type: kind,
+        category: url.searchParams.get("category") || "*",
+        page: Number.parseInt(url.searchParams.get("page") || "1", 10) || 1,
+        search: url.searchParams.get("search") || "",
+        bypass: forceRefresh,
+      },
+      logger
+    );
+    return jsonResponse(data, 200, { "X-Cache-Status": data.cached ? "HIT" : "MISS" });
+  }
+
+  // Series episodes JSON API
+  if (path === "/api/series/episodes") {
+    const seriesId = url.searchParams.get("id")?.trim();
+    if (!seriesId) return jsonResponse({ error: "Missing ?id= series ID" }, 400);
+    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
+    const dummySeries: VodItem = {
+      id: seriesId,
+      name: url.searchParams.get("name") || `Series ${seriesId}`,
+      cmd: "",
+      categoryId: "",
+      groupTitle: "Series",
+      logo: "",
+      isSeries: true,
+    };
+    const episodes = await getSeriesEpisodes(env, ctx, portal, session.token, proxyOpts, dummySeries, logger);
+    return jsonResponse({ seriesId, count: episodes.length, episodes });
+  }
+
+  // Short EPG JSON API
+  if (path === "/api/epg") {
+    const chId = url.searchParams.get("ch_id")?.trim();
+    if (!chId) return jsonResponse({ error: "Missing ?ch_id= channel ID" }, 400);
+    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, false, logger);
+    const programs = await getShortEpg(env, ctx, portal, session.token, proxyOpts, chId, 12, logger);
+    return jsonResponse({ channelId: chId, count: programs.length, programs });
+  }
+
+  // M3U playlist routes: /playlist.m3u8, /vod.m3u8, /series.m3u8, /all.m3u8
+  if (path === "/playlist.m3u8" || path === "/vod.m3u8" || path === "/series.m3u8" || path === "/all.m3u8") {
+    const type: PlaylistOptions["type"] =
+      path === "/vod.m3u8"
+        ? "vod"
+        : path === "/series.m3u8"
+          ? "series"
+          : path === "/all.m3u8"
+            ? "all"
+            : "live";
+
+    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
+    const options = parsePlaylistOptions(url, env, type, resolved.queryCreds);
+    const clientIp = request.headers.get("CF-Connecting-IP") || "Unknown";
+
+    let channels = undefined;
+    let vodItems: VodItem[] | undefined = undefined;
+    let episodes: SeriesEpisode[] | undefined = undefined;
+    let cached = session.cached;
+
+    if (type === "live" || type === "all") {
+      const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, forceRefresh, logger);
+      channels = bundle.channels;
+      cached = bundle.cached;
+    }
+
+    if (type === "vod" || type === "all") {
+      const vodPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
+      const vodRes = await getVodList(
+        env,
+        ctx,
+        portal,
+        portalKey,
+        session.token,
+        proxyOpts,
+        { type: "vod", category: url.searchParams.get("category") || "*", page: vodPage, search: options.search || "", bypass: forceRefresh },
+        logger
+      );
+      vodItems = vodRes.items;
+      cached = vodRes.cached;
+    }
+
+    if (type === "series" || type === "all") {
+      const seriesPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
+      const seriesRes = await getVodList(
+        env,
+        ctx,
+        portal,
+        portalKey,
+        session.token,
+        proxyOpts,
+        { type: "series", category: url.searchParams.get("category") || "*", page: seriesPage, search: options.search || "", bypass: forceRefresh },
+        logger
+      );
+      // Expand episodes for the first few series so playlists stay fast within Worker limits
+      const maxExpand = type === "series" ? 5 : 2;
+      const expanded: SeriesEpisode[] = [];
+      for (const s of seriesRes.items.slice(0, maxExpand)) {
+        try {
+          const eps = await getSeriesEpisodes(env, ctx, portal, session.token, proxyOpts, s, logger);
+          expanded.push(...eps);
+        } catch (err) {
+          logger.warn("series_expand_failed", { seriesId: s.id, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      episodes = expanded;
+    }
+
+    const m3u = generateM3U({
+      origin: url.origin,
+      portal,
+      profile: session.profile,
+      accountInfo: session.accountInfo,
+      clientIp,
+      usedProxy: session.usedProxy,
+      cached,
+      channels,
+      vodItems,
+      episodes,
+      options,
+    });
+
+    return new Response(m3u, {
+      headers: withCors({
+        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+        "Content-Disposition": `inline; filename="${type}.m3u8"`,
+        "X-Cache-Status": cached ? "HIT" : "MISS",
+        "X-Used-Proxy": session.usedProxy || "DIRECT",
+      }),
+    });
+  }
+
+  // VOD & Series stream route: /stream/vod/:id.mp4 or /stream/series/:id.mp4
+  const mediaMatch = path.match(/^\/stream\/(vod|series)\/([^/]+?)(?:\.(mp4|mkv|m3u8|ts))?$/i);
+  if (mediaMatch) {
+    const kind = mediaMatch[1].toLowerCase() as "vod" | "series";
+    const idParam = decodeURIComponent(mediaMatch[2]);
+    const cmd = url.searchParams.get("cmd") || idParam;
+    const episodeRaw = url.searchParams.get("episode");
+    const episode = episodeRaw ? Number.parseInt(episodeRaw, 10) || undefined : undefined;
+    return handleVodOrLiveStream(request, env, ctx, url, portal, portalKey, logger, {
+      kind,
+      idOrCmd: cmd,
+      episode,
+    });
+  }
+
+  // Live TV stream route: /:id.m3u8
+  const lastPart = path.split("/").pop() || "";
+  if (lastPart.endsWith(".m3u8")) {
+    const streamId = decodeURIComponent(lastPart.slice(0, -5));
+    if (!streamId) {
+      return jsonResponse({ error: "Missing channel ID" }, 400);
+    }
+    return handleVodOrLiveStream(request, env, ctx, url, portal, portalKey, logger, {
+      kind: "itv",
+      idOrCmd: streamId,
+    });
+  }
+
+  return jsonResponse({ error: "Not Found", path }, 404);
+}
+
+export default {
+  async fetch(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
+    try {
+      return await handleRequest(request, env, ctx);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(JSON.stringify({ ts: new Date().toISOString(), level: "error", event: "unhandled_exception", error: message, path: new URL(request.url).pathname }));
+      return jsonResponse({ error: message }, 500);
+    }
+  },
+} satisfies ExportedHandler<AppEnv>;
