@@ -4,6 +4,7 @@ import {
   getPortalCacheKey,
   loadAllPortals,
   parseBool,
+  patchKvPortal,
   resolvePortalConfig,
   resolveProxyOptions,
   saveKvPortal,
@@ -27,6 +28,7 @@ import { generateM3U } from "./m3u";
 import { fetchThroughProxy, getProxyPool } from "./proxy";
 import {
   createStreamLink,
+  diagnosePortal,
   getChannels,
   getSeriesEpisodes,
   getSession,
@@ -238,13 +240,64 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       const saved = await saveKvPortal(env, body);
       return jsonResponse({ ok: true, portal: toSafePortalSummary(saved, "kv") }, 201);
     }
+    if (request.method === "PATCH") {
+      const body = (await request.json().catch(() => null)) as (Partial<PortalConfig> & { id?: string }) | null;
+      const id = body?.id?.trim().toLowerCase() || url.searchParams.get("id")?.trim().toLowerCase();
+      if (!id || !body) {
+        return jsonResponse({ error: "Portal id and patch fields are required" }, 400);
+      }
+      const updated = await patchKvPortal(env, id, body);
+      if (!updated) {
+        return jsonResponse({ error: "KV portal not found (env/default portals must be edited via secrets)" }, 404);
+      }
+      const portalKey = await getPortalCacheKey(updated);
+      await invalidateSession(env, portalKey);
+      return jsonResponse({ ok: true, portal: toSafePortalSummary(updated, "kv") });
+    }
     if (request.method === "DELETE") {
-      const id = url.searchParams.get("id")?.trim();
+      const id = url.searchParams.get("id")?.trim().toLowerCase();
       if (!id) return jsonResponse({ error: "Missing portal id" }, 400);
       const removed = await deleteKvPortal(env, id);
+      await clearPinnedProxy(env, id);
       return jsonResponse({ ok: removed, id });
     }
     return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+
+  // Diagnose & auto-fix stubborn portals (tests API paths, UA profiles, GET/POST, autoDeviceIds, get_all_channels vs get_ordered_list)
+  if (path === "/api/portals/diagnose" && (request.method === "POST" || request.method === "GET")) {
+    const body =
+      request.method === "POST"
+        ? ((await request.json().catch(() => ({}))) as { portalId?: string; apply?: boolean; proxyMode?: string })
+        : {};
+    const diagUrl = new URL(url.toString());
+    if (body.portalId) diagUrl.searchParams.set("portal", body.portalId);
+    if (body.proxyMode === "direct_only") diagUrl.searchParams.set("proxy", "0");
+    if (body.proxyMode === "proxy_first") diagUrl.searchParams.set("proxy", "1");
+
+    const resolvedDiag = await resolvePortalConfig(env, diagUrl);
+    if (!resolvedDiag.portal) {
+      return jsonResponse({ error: "Portal not found" }, 404);
+    }
+    const diagPortal = resolvedDiag.portal;
+    const diagProxyOpts = resolveProxyOptions(env, diagUrl, diagPortal);
+    const report = await diagnosePortal(env, ctx, diagPortal, diagProxyOpts, logger);
+
+    let applied = false;
+    if (body.apply && report.recommendedPatch && resolvedDiag.source === "kv") {
+      const patched = await patchKvPortal(env, diagPortal.id, report.recommendedPatch);
+      if (patched) {
+        applied = true;
+        const pKey = await getPortalCacheKey(patched);
+        await cacheDeletePrefix(env, portalCachePrefix(pKey));
+      }
+    }
+
+    return jsonResponse({
+      portal: toSafePortalSummary(diagPortal, resolvedDiag.source || "default"),
+      ...report,
+      applied,
+    });
   }
 
   // Geonode proxy pool inspection & live test routes

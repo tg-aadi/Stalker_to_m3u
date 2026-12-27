@@ -3,12 +3,14 @@ import { sha256Hex, timingSafeEqualStrings } from "./crypto";
 import { listPinnedProxies } from "./hits";
 import type {
   AppEnv,
+  ChannelSyncMode,
   PortalConfig,
   ProxyFetchOptions,
   ProxyMode,
   ProxyNode,
   ProxyProtocol,
   SafePortalSummary,
+  StalkerUaProfile,
 } from "./types";
 
 const KV_PORTALS_KEY = "config:portals";
@@ -93,17 +95,38 @@ function normalizePortalEntry(
     serial: (raw.serial || "").trim(),
     deviceId: (raw.deviceId || raw.device_id || "").trim(),
     deviceId2: (raw.deviceId2 || raw.device_id_2 || "").trim(),
-    stbType: (raw.stbType || raw.stb_type || env.STALKER_STB_TYPE || "MAG250").trim(),
+    signature: raw.signature?.trim() || undefined,
+    stbType: (raw.stbType || raw.stb_type || env.STALKER_STB_TYPE || "MAG250").trim().toUpperCase(),
     apiSignature: (raw.apiSignature || raw.api_signature || env.STALKER_API_SIGNATURE || "263").trim(),
     userAgent: (raw.userAgent || raw.user_agent || defaultUserAgent(env)).trim(),
     apiPath: raw.apiPath?.trim()
       ? (raw.apiPath.trim().startsWith("/") ? raw.apiPath.trim() : `/${raw.apiPath.trim()}`)
       : undefined,
+    uaProfile: isValidUaProfile(raw.uaProfile) ? raw.uaProfile : undefined,
+    linkType: raw.linkType === "Ethernet" || raw.linkType === "WiFi" ? raw.linkType : undefined,
+    timezone: raw.timezone?.trim() || undefined,
+    autoDeviceIds: typeof raw.autoDeviceIds === "boolean" ? raw.autoDeviceIds : true,
+    usePost: typeof raw.usePost === "boolean" ? raw.usePost : false,
+    skipSecondHandshake: typeof raw.skipSecondHandshake === "boolean" ? raw.skipSecondHandshake : false,
+    channelSyncMode: isValidChannelSyncMode(raw.channelSyncMode) ? raw.channelSyncMode : "auto",
     useProxy: typeof raw.useProxy === "boolean" ? raw.useProxy : undefined,
+    proxyMode: isValidProxyMode(raw.proxyMode) ? raw.proxyMode : undefined,
     proxyCountry: raw.proxyCountry?.trim().toUpperCase() || undefined,
     proxyProtocol: isValidProtocol(raw.proxyProtocol) ? raw.proxyProtocol : undefined,
     preferredProxy: raw.preferredProxy && raw.preferredProxy.ip && raw.preferredProxy.port ? raw.preferredProxy : undefined,
   };
+}
+
+function isValidUaProfile(v: string | undefined): v is StalkerUaProfile {
+  return v === "mag" || v === "mag-modern" || v === "tivimate" || v === "chrome-stb";
+}
+
+function isValidChannelSyncMode(v: string | undefined): v is ChannelSyncMode {
+  return v === "auto" || v === "all" || v === "ordered";
+}
+
+function isValidProxyMode(v: string | undefined): v is ProxyMode {
+  return v === "direct_first" || v === "proxy_first" || v === "direct_only";
 }
 
 export async function loadAllPortals(env: AppEnv): Promise<Array<{ portal: PortalConfig; source: SafePortalSummary["source"] }>> {
@@ -187,6 +210,21 @@ export async function saveKvPortal(env: AppEnv, raw: Partial<PortalConfig>): Pro
   return portal;
 }
 
+export async function patchKvPortal(
+  env: AppEnv,
+  id: string,
+  patch: Partial<PortalConfig>
+): Promise<PortalConfig | null> {
+  const existing = (await cacheGetJson<PortalConfig[]>(env, KV_PORTALS_KEY)) ?? [];
+  const idx = existing.findIndex((p) => p.id === id);
+  if (idx === -1) return null;
+  const merged = normalizePortalEntry({ ...existing[idx], ...patch, id: existing[idx].id }, env, existing[idx].id);
+  if (!merged) return null;
+  existing[idx] = merged;
+  await cachePutJson(env, KV_PORTALS_KEY, existing, 365 * 24 * 60 * 60);
+  return merged;
+}
+
 export async function deleteKvPortal(env: AppEnv, id: string): Promise<boolean> {
   const existing = (await cacheGetJson<PortalConfig[]>(env, KV_PORTALS_KEY)) ?? [];
   const next = existing.filter((p) => p.id !== id);
@@ -208,6 +246,16 @@ export function toSafePortalSummary(
     macMasked: maskMac(portal.mac),
     stbType: portal.stbType,
     apiPath: portal.apiPath,
+    uaProfile: portal.uaProfile,
+    linkType: portal.linkType,
+    timezone: portal.timezone,
+    autoDeviceIds: portal.autoDeviceIds,
+    usePost: portal.usePost,
+    skipSecondHandshake: portal.skipSecondHandshake,
+    channelSyncMode: portal.channelSyncMode,
+    proxyMode: portal.proxyMode,
+    proxyCountry: portal.proxyCountry,
+    proxyProtocol: portal.proxyProtocol,
     source,
     useProxy: portal.useProxy,
     preferredProxy: pp ? `${pp.protocol}://${pp.ip}:${pp.port} (${pp.country})` : null,
@@ -344,6 +392,9 @@ export function resolveProxyOptions(
       mode = "direct_only";
       enabled = false;
     }
+  } else if (portal?.proxyMode) {
+    mode = portal.proxyMode;
+    enabled = portal.proxyMode === "proxy_first" || Boolean(customProxy || portal?.preferredProxy);
   } else if (portal?.useProxy === false) {
     mode = "direct_only";
     enabled = false;

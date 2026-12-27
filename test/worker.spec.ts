@@ -2,7 +2,7 @@ import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { cacheGetJson, cachePutJson } from "../src/cache";
 import { maskMac, normalizeHost, parseCustomProxyUrl, resolveProxyOptions } from "../src/config";
-import { generateHardwareVersions, timingSafeEqualStrings } from "../src/crypto";
+import { computeStalkerDeviceInfo, generateHardwareVersions, timingSafeEqualStrings } from "../src/crypto";
 import { filterAndSortChannels, generateM3U } from "../src/m3u";
 import {
   buildGeonodeUrl,
@@ -406,5 +406,47 @@ describe("Workers runtime KV & HTTP endpoints", () => {
       body: JSON.stringify({ mode: "connectivity", targetUrl: "http://169.254.169.254/latest/meta-data" }),
     });
     expect(scanResp.status).toBe(400);
+  });
+
+  it("auto-computes Stalker device IDs from MAC and supports PATCH/DELETE /api/portals", async () => {
+    const info = await computeStalkerDeviceInfo("00:1A:79:11:22:33");
+    expect(info.snCut).toHaveLength(13);
+    expect(info.deviceId).toMatch(/^[0-9A-F]{64}$/);
+    expect(info.deviceId2).toBe(info.deviceId);
+    expect(info.signature).toMatch(/^[0-9A-F]{64}$/);
+
+    const patchResp = await exports.default.fetch("https://example.com/api/portals", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "test-portal",
+        apiPath: "/portal.php",
+        uaProfile: "tivimate",
+        channelSyncMode: "ordered",
+        usePost: true,
+        skipSecondHandshake: true,
+      }),
+    });
+    expect(patchResp.status).toBe(200);
+    const patched = (await patchResp.json()) as {
+      ok: boolean;
+      portal: { apiPath: string; uaProfile: string; channelSyncMode: string; usePost: boolean; skipSecondHandshake: boolean };
+    };
+    expect(patched.ok).toBe(true);
+    expect(patched.portal.apiPath).toBe("/portal.php");
+    expect(patched.portal.uaProfile).toBe("tivimate");
+    expect(patched.portal.channelSyncMode).toBe("ordered");
+    expect(patched.portal.usePost).toBe(true);
+    expect(patched.portal.skipSecondHandshake).toBe(true);
+
+    const delResp = await exports.default.fetch("https://example.com/api/portals?id=test-portal", {
+      method: "DELETE",
+    });
+    expect(delResp.status).toBe(200);
+    expect(((await delResp.json()) as { ok: boolean }).ok).toBe(true);
+
+    const listResp = await exports.default.fetch("https://example.com/api/portals");
+    const listData = (await listResp.json()) as { portals: Array<{ id: string }> };
+    expect(listData.portals.some((p) => p.id === "test-portal")).toBe(false);
   });
 });

@@ -130,7 +130,8 @@ test/
 | `GET /api/series` | Paginated Series list JSON |
 | `GET /api/series/episodes?id=...` | Seasons & episodes for a series |
 | `GET /api/epg?ch_id=...` | Short EPG schedule for a channel |
-| `GET/POST/DELETE /api/portals` | Manage multi-portal profiles in KV |
+| `GET/POST/PATCH/DELETE /api/portals` | List, add, update advanced options, or remove portal profiles in KV |
+| `POST /api/portals/diagnose` | Probe API paths, UA profiles, GET/POST, auto device IDs, and `get_all_channels` vs `get_ordered_list` |
 | `GET /api/proxies` | Inspect/refresh cached Geonode proxy pool |
 | `GET /api/proxies/test` | Test a specific proxy (`?ip=...&port=...&protocol=http`) |
 | `POST /api/proxies/scan` | Batched proxy scanner (up to 6 concurrent); auto-saves hits & optionally pins fastest proxy to portal |

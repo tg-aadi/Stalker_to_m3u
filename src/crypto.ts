@@ -62,6 +62,46 @@ export async function generateHardwareVersions(mac: string, serial: string): Pro
   return { hwVersion, hwVersion2 };
 }
 
+/**
+ * Computes Stalker/Ministra STB identifiers from MAC address (matching Infomir MAG / NexusSTB convention)
+ * whenever explicit serial/device_id/signature overrides are not supplied.
+ */
+export async function computeStalkerDeviceInfo(
+  rawMac: string,
+  extras: {
+    serial?: string;
+    deviceId?: string;
+    deviceId2?: string;
+    signature?: string;
+  } = {}
+): Promise<{
+  sn: string;
+  snCut: string;
+  deviceId: string;
+  deviceId2: string;
+  signature: string;
+}> {
+  const mac = rawMac.trim().toUpperCase();
+  const macMd5Upper = (await md5Hex(mac)).toUpperCase();
+  const cleanSerial = (extras.serial || "").trim().toUpperCase();
+  const cleanDev1 = (extras.deviceId || "").trim().toUpperCase();
+  const cleanDev2 = (extras.deviceId2 || "").trim().toUpperCase();
+  const cleanSig = (extras.signature || "").trim().toUpperCase();
+
+  const snCut = cleanSerial ? cleanSerial.slice(0, 13) : macMd5Upper.slice(0, 13);
+  const deviceId = cleanDev1 || (await sha256Hex(mac)).toUpperCase();
+  const deviceId2 = cleanDev2 || deviceId;
+  const signature = cleanSig || (await sha256Hex(snCut + mac)).toUpperCase();
+
+  return {
+    sn: cleanSerial || snCut,
+    snCut,
+    deviceId,
+    deviceId2,
+    signature,
+  };
+}
+
 function toHex(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   let out = "";

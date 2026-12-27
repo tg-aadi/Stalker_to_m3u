@@ -552,6 +552,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       <div class="topbar-controls">
         <select id="portalSelect" title="Select Portal"></select>
         <button id="addPortalBtn" class="btn-sm">+ Portal</button>
+        <button id="managePortalsBtn" class="btn-sm">⚙ Manage</button>
         <button id="purgeCacheBtn" class="btn-sm btn-danger">Purge Cache</button>
         <span class="pill" id="statusPill"><span class="dot warn" id="statusDot"></span><span id="statusText">Connecting...</span></span>
       </div>
@@ -1216,6 +1217,61 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       }
     }
 
+    function advancedPortalFieldsHtml(p = {}) {
+      const stbOptions = ["MAG250","MAG254","MAG256","MAG270","MAG275","MAG322","MAG324","MAG349","MAG351","MAG420","MAG424","MAG520","MAG524"];
+      const stbVal = p.stbType || "MAG250";
+      const uaVal = p.uaProfile || "";
+      const linkVal = p.linkType || "";
+      const proxyModeVal = p.proxyMode || "direct_first";
+      const syncVal = p.channelSyncMode || "auto";
+      return (
+        '<details style="border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:rgba(3,7,18,0.5);">' +
+          '<summary style="cursor:pointer;font-weight:700;font-size:0.8rem;color:var(--cyan);font-family:var(--mono);">⚙ Advanced Options (Fix Unfetched Portals)</summary>' +
+          '<div style="display:grid;gap:9px;margin-top:10px;">' +
+            '<div class="field"><label>API Path (blank = auto-detect)</label><input name="apiPath" value="' + escapeHtml(p.apiPath || "") + '" placeholder="/portal.php or /stalker_portal/server/load.php" /></div>' +
+            '<div class="field"><label>STB Model</label><select name="stbType">' +
+              stbOptions.map((m) => '<option value="' + m + '"' + (m === stbVal ? " selected" : "") + ">" + m + "</option>").join("") +
+            '</select></div>' +
+            '<div class="field"><label>UA Profile (NexusSTB presets)</label><select name="uaProfile">' +
+              '<option value=""' + (!uaVal ? " selected" : "") + '>Default (MAG250)</option>' +
+              '<option value="mag"' + (uaVal === "mag" ? " selected" : "") + '>MAG Classic</option>' +
+              '<option value="mag-modern"' + (uaVal === "mag-modern" ? " selected" : "") + '>MAG Modern (rev 2738)</option>' +
+              '<option value="tivimate"' + (uaVal === "tivimate" ? " selected" : "") + '>TiviMate 5.1.5</option>' +
+              '<option value="chrome-stb"' + (uaVal === "chrome-stb" ? " selected" : "") + '>Chrome STB Browser</option>' +
+            '</select></div>' +
+            '<div class="field"><label>Link Type</label><select name="linkType">' +
+              '<option value=""' + (!linkVal ? " selected" : "") + '>Auto</option>' +
+              '<option value="WiFi"' + (linkVal === "WiFi" ? " selected" : "") + '>WiFi</option>' +
+              '<option value="Ethernet"' + (linkVal === "Ethernet" ? " selected" : "") + '>Ethernet</option>' +
+            '</select></div>' +
+            '<div class="field"><label>Proxy Routing Mode</label><select name="proxyMode">' +
+              '<option value="direct_first"' + (proxyModeVal === "direct_first" ? " selected" : "") + '>Direct First (fallback to proxy)</option>' +
+              '<option value="proxy_first"' + (proxyModeVal === "proxy_first" ? " selected" : "") + '>Proxy First (CUSTOM / Pinned / Geonode)</option>' +
+              '<option value="direct_only"' + (proxyModeVal === "direct_only" ? " selected" : "") + '>Direct Only</option>' +
+            '</select></div>' +
+            '<div class="field"><label>Channel Sync Mode</label><select name="channelSyncMode">' +
+              '<option value="auto"' + (syncVal === "auto" ? " selected" : "") + '>Auto (get_all_channels → get_ordered_list)</option>' +
+              '<option value="all"' + (syncVal === "all" ? " selected" : "") + '>get_all_channels Only</option>' +
+              '<option value="ordered"' + (syncVal === "ordered" ? " selected" : "") + '>Paginated get_ordered_list Only</option>' +
+            '</select></div>' +
+            '<div class="field"><label>Timezone Cookie</label><input name="timezone" value="' + escapeHtml(p.timezone || "GMT") + '" placeholder="GMT or Asia/Kolkata" /></div>' +
+            '<label class="toggle"><input type="checkbox" name="autoDeviceIds"' + (p.autoDeviceIds !== false ? " checked" : "") + ' /> Auto-compute SN/DeviceID/Signature from MAC</label>' +
+            '<label class="toggle"><input type="checkbox" name="usePost"' + (p.usePost ? " checked" : "") + ' /> Use POST form-urlencoded (bypass GET WAF)</label>' +
+            '<label class="toggle"><input type="checkbox" name="skipSecondHandshake"' + (p.skipSecondHandshake ? " checked" : "") + ' /> Skip 2nd handshake (keep 1st token)</label>' +
+          '</div>' +
+        '</details>'
+      );
+    }
+
+    function readPortalForm(form) {
+      const fd = new FormData(form);
+      const body = Object.fromEntries(fd.entries());
+      body.autoDeviceIds = form.elements.autoDeviceIds ? form.elements.autoDeviceIds.checked : true;
+      body.usePost = form.elements.usePost ? form.elements.usePost.checked : false;
+      body.skipSecondHandshake = form.elements.skipSecondHandshake ? form.elements.skipSecondHandshake.checked : false;
+      return body;
+    }
+
     function openAddPortalModal() {
       openModal("Add KV Portal Profile",
         '<form id="portalForm" style="display:grid;gap:10px;">' +
@@ -1223,18 +1279,16 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           '<div class="field"><label>Display Name</label><input name="name" required placeholder="e.g. Sports EU Portal" /></div>' +
           '<div class="field"><label>Portal Host</label><input name="host" required placeholder="example.com:8080" /></div>' +
           '<div class="field"><label>MAC Address</label><input name="mac" required placeholder="00:1A:79:XX:XX:XX" /></div>' +
-          '<div class="field"><label>Serial Number</label><input name="serial" placeholder="Optional" /></div>' +
-          '<div class="field"><label>Device ID</label><input name="deviceId" placeholder="Optional" /></div>' +
-          '<div class="field"><label>STB Type</label><input name="stbType" value="MAG250" /></div>' +
+          '<div class="field"><label>Serial Number</label><input name="serial" placeholder="Optional (auto-derived if blank)" /></div>' +
+          '<div class="field"><label>Device ID</label><input name="deviceId" placeholder="Optional (auto-derived if blank)" /></div>' +
           '<div class="field"><label>Protocol</label><select name="protocol"><option value="http">http</option><option value="https">https</option></select></div>' +
-          '<div class="field"><label>API Path (optional, auto-detected if blank)</label><input name="apiPath" placeholder="e.g. /portal.php or /stalker_portal/server/load.php" /></div>' +
+          advancedPortalFieldsHtml({}) +
           '<button type="submit" class="btn-primary">Save Portal to KV</button>' +
         '</form>'
       );
       $("portalForm").addEventListener("submit", async (e) => {
         e.preventDefault();
-        const fd = new FormData(e.target);
-        const body = Object.fromEntries(fd.entries());
+        const body = readPortalForm(e.target);
         try {
           await apiFetch("/api/portals", {}, {
             method: "POST",
@@ -1252,6 +1306,123 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           toast("Error: " + err.message);
         }
       });
+    }
+
+    function openEditPortalModal(portal) {
+      openModal("Edit Advanced Options • " + portal.name,
+        '<form id="editPortalForm" style="display:grid;gap:10px;">' +
+          '<div style="font-size:0.78rem;color:var(--muted);font-family:var(--mono);">' +
+            escapeHtml(portal.protocol + "://" + portal.host + " · " + portal.macMasked) +
+          '</div>' +
+          '<div class="field"><label>Display Name</label><input name="name" value="' + escapeHtml(portal.name) + '" /></div>' +
+          '<div class="field"><label>Protocol</label><select name="protocol">' +
+            '<option value="http"' + (portal.protocol === "http" ? " selected" : "") + '>http</option>' +
+            '<option value="https"' + (portal.protocol === "https" ? " selected" : "") + '>https</option>' +
+          '</select></div>' +
+          advancedPortalFieldsHtml(portal) +
+          '<button type="submit" class="btn-primary">Save Changes</button>' +
+        '</form>'
+      );
+      $("editPortalForm").querySelector("details").open = true;
+      $("editPortalForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const body = readPortalForm(e.target);
+        body.id = portal.id;
+        try {
+          await apiFetch("/api/portals", {}, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          toast("Updated " + portal.name + "!");
+          await loadPortals();
+          openManagePortalsModal();
+          if (state.portalId === portal.id) loadStatusAndChannels(true);
+        } catch (err) {
+          toast("Update failed: " + err.message);
+        }
+      });
+    }
+
+    async function runPortalDiagnose(portalId, name) {
+      openModal("Auto-Fix Diagnose • " + name, '<div class="empty">Testing API paths, UA profiles, GET/POST, auto device IDs, and channel sync modes...</div>');
+      try {
+        const res = await apiFetch("/api/portals/diagnose", {}, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ portalId, apply: false }),
+        });
+        const rows = (res.checks || []).map((c) =>
+          '<tr>' +
+            '<td>' + escapeHtml(c.step) + '</td>' +
+            '<td>' + escapeHtml(c.apiPath) + '</td>' +
+            '<td>' + escapeHtml(c.uaProfile + " / " + c.method) + '</td>' +
+            '<td>' + (c.ok ? '<span class="badge green">OK</span>' : '<span class="badge" style="color:var(--rose);border-color:rgba(251,113,133,0.4);">FAIL</span>') + '</td>' +
+            '<td style="font-size:0.74rem;">' + escapeHtml(c.detail) + '</td>' +
+          '</tr>'
+        ).join("");
+        $("modalBody").innerHTML =
+          '<p style="font-size:0.84rem;margin-bottom:12px;">' + escapeHtml(res.summary || "") + '</p>' +
+          '<div class="table-wrap" style="margin-bottom:12px;"><table><thead><tr><th>Step</th><th>Path</th><th>UA / Method</th><th>Result</th><th>Detail</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+          (res.recommendedPatch && res.portal?.source === "kv"
+            ? '<button id="applyDiagFixBtn" class="btn-primary">Apply Recommended Fix to KV</button>'
+            : '<button class="btn-sm" onclick="document.getElementById(\'modalCloseBtn\').click()">Done</button>');
+        const applyBtn = $("applyDiagFixBtn");
+        if (applyBtn) {
+          applyBtn.addEventListener("click", async () => {
+            try {
+              await apiFetch("/api/portals", {}, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: portalId, ...res.recommendedPatch }),
+              });
+              toast("Applied fix to " + name + "!");
+              closeModal();
+              await loadPortals();
+              state.portalId = portalId;
+              $("portalSelect").value = portalId;
+              loadStatusAndChannels(true);
+            } catch (err) {
+              toast("Apply failed: " + err.message);
+            }
+          });
+        }
+      } catch (err) {
+        $("modalBody").innerHTML = '<div class="empty">' + escapeHtml(err.message) + '</div>';
+      }
+    }
+
+    async function openManagePortalsModal() {
+      await loadPortals();
+      if (state.portals.length === 0) {
+        openModal("Manage Portals", '<div class="empty">No portals saved yet. Click "+ Portal" to add one.</div>');
+        return;
+      }
+      const rows = state.portals.map((p) =>
+        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid rgba(148,163,184,0.14);">' +
+          '<div style="min-width:200px;flex:1;">' +
+            '<div style="font-weight:700;">' + escapeHtml(p.name) + ' <span class="badge">' + escapeHtml(p.source.toUpperCase()) + '</span></div>' +
+            '<div style="font-size:0.74rem;color:var(--muted);font-family:var(--mono);">' +
+              escapeHtml(p.protocol + "://" + p.host + (p.apiPath || "") + " · " + p.macMasked) +
+            '</div>' +
+            '<div style="font-size:0.7rem;color:var(--muted);font-family:var(--mono);margin-top:3px;">' +
+              'Mode: ' + escapeHtml(p.proxyMode || "direct_first") +
+              ' · Sync: ' + escapeHtml(p.channelSyncMode || "auto") +
+              (p.uaProfile ? ' · UA: ' + escapeHtml(p.uaProfile) : "") +
+              (p.usePost ? ' · POST' : "") +
+              (p.skipSecondHandshake ? ' · 1-HS' : "") +
+              (p.preferredProxy ? ' · Pin: ' + escapeHtml(p.preferredProxy) : "") +
+            '</div>' +
+          '</div>' +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+            '<button class="btn-sm btn-primary" data-diag-portal="' + escapeHtml(p.id) + '" data-diag-name="' + escapeHtml(p.name) + '">Auto-Fix</button>' +
+            (p.source === "kv" ? '<button class="btn-sm" data-edit-portal="' + escapeHtml(p.id) + '">Edit</button>' : "") +
+            (p.preferredProxy ? '<button class="btn-sm" data-unpin-portal="' + escapeHtml(p.id) + '">Unpin</button>' : "") +
+            (p.source === "kv" ? '<button class="btn-sm btn-danger" data-del-portal="' + escapeHtml(p.id) + '" data-del-name="' + escapeHtml(p.name) + '">Remove</button>' : "") +
+          '</div>' +
+        '</div>'
+      ).join("");
+      openModal("Manage Portals (" + state.portals.length + ")", rows);
     }
 
     async function loadSavedHits() {
@@ -1470,6 +1641,36 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         }
         return;
       }
+      const diagBtn = e.target.closest("[data-diag-portal]");
+      if (diagBtn) {
+        runPortalDiagnose(diagBtn.getAttribute("data-diag-portal"), diagBtn.getAttribute("data-diag-name"));
+        return;
+      }
+      const editPortalBtn = e.target.closest("[data-edit-portal]");
+      if (editPortalBtn) {
+        const pid = editPortalBtn.getAttribute("data-edit-portal");
+        const found = state.portals.find((x) => x.id === pid);
+        if (found) openEditPortalModal(found);
+        return;
+      }
+      const delPortalBtn = e.target.closest("[data-del-portal]");
+      if (delPortalBtn) {
+        const pid = delPortalBtn.getAttribute("data-del-portal");
+        const pname = delPortalBtn.getAttribute("data-del-name") || pid;
+        if (!confirm('Remove portal "' + pname + '" from KV?')) return;
+        try {
+          await apiFetch("/api/portals", { id: pid }, { method: "DELETE" });
+          toast("Removed portal " + pname);
+          if (state.portalId === pid) state.portalId = "";
+          await loadPortals();
+          updateBuilderUrl();
+          await openManagePortalsModal();
+          if (state.portalId) loadStatusAndChannels(false);
+        } catch (err) {
+          toast("Remove failed: " + err.message);
+        }
+        return;
+      }
       const delHitBtn = e.target.closest("[data-del-hit]");
       if (delHitBtn) {
         try {
@@ -1531,6 +1732,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
     });
 
     $("addPortalBtn").addEventListener("click", openAddPortalModal);
+    $("managePortalsBtn").addEventListener("click", openManagePortalsModal);
     $("modalCloseBtn").addEventListener("click", closeModal);
     $("modalBackdrop").addEventListener("click", (e) => { if (e.target === $("modalBackdrop")) closeModal(); });
 

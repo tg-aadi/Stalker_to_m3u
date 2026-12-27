@@ -1,3 +1,6 @@
+export type StalkerUaProfile = "mag" | "mag-modern" | "tivimate" | "chrome-stb";
+export type ChannelSyncMode = "auto" | "all" | "ordered";
+
 export interface PortalConfig {
   id: string;
   name: string;
@@ -7,15 +10,29 @@ export interface PortalConfig {
   serial: string;
   deviceId: string;
   deviceId2: string;
+  signature?: string;
   stbType: string;
   apiSignature: string;
   userAgent: string;
   /** Optional custom Stalker API endpoint path (e.g. /portal.php or /stalker_portal/server/load.php) */
   apiPath?: string;
+  /** UA preset inspired by NexusSTB */
+  uaProfile?: StalkerUaProfile;
+  linkType?: "WiFi" | "Ethernet";
+  timezone?: string;
+  /** Auto-compute SN/deviceId/deviceId2/signature from MAC when blank */
+  autoDeviceIds?: boolean;
+  /** Send Stalker API queries as POST form-urlencoded to bypass GET WAF rules */
+  usePost?: boolean;
+  /** Skip 2nd handshake call to preserve strict single-token portals */
+  skipSecondHandshake?: boolean;
+  /** Channel fetch strategy: auto (try get_all_channels then get_ordered_list), all, or ordered */
+  channelSyncMode?: ChannelSyncMode;
   hwVersion?: string;
   hwVersion2?: string;
   /** Optional portal-specific proxy override */
   useProxy?: boolean;
+  proxyMode?: ProxyMode;
   proxyCountry?: string;
   proxyProtocol?: ProxyProtocol;
   /** Pinned working proxy discovered by proxy scanner */
@@ -30,6 +47,16 @@ export interface SafePortalSummary {
   macMasked: string;
   stbType: string;
   apiPath?: string;
+  uaProfile?: StalkerUaProfile;
+  linkType?: "WiFi" | "Ethernet";
+  timezone?: string;
+  autoDeviceIds?: boolean;
+  usePost?: boolean;
+  skipSecondHandshake?: boolean;
+  channelSyncMode?: ChannelSyncMode;
+  proxyMode?: ProxyMode;
+  proxyCountry?: string;
+  proxyProtocol?: ProxyProtocol;
   source: "default" | "env" | "kv" | "query";
   useProxy?: boolean;
   preferredProxy?: string | null;

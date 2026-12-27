@@ -1,6 +1,6 @@
 import { cacheDelete, cacheGetJson, cachePutJson, portalCachePrefix, withJsonCache } from "./cache";
 import { parseIntEnv } from "./config";
-import { generateHardwareVersions } from "./crypto";
+import { computeStalkerDeviceInfo, generateHardwareVersions } from "./crypto";
 import type { RequestLogger } from "./logger";
 import { fetchThroughProxy, proxyFetch } from "./proxy";
 import type {
@@ -16,19 +16,38 @@ import type {
   StalkerAccountInfo,
   StalkerProfile,
   StalkerSession,
+  StalkerUaProfile,
   VodCategory,
   VodItem,
 } from "./types";
 
 /**
- * Common Stalker/Ministra API endpoints across IPTV providers.
+ * Common Stalker/Ministra API endpoints across IPTV providers (ordered to avoid Nginx WAF 403s).
  */
 export const CANDIDATE_API_PATHS = [
   "/stalker_portal/server/load.php",
   "/portal.php",
   "/server/load.php",
+  "/stalker_portal/portal.php",
   "/c/server/load.php",
 ];
+
+export const ALL_UA_PROFILES: StalkerUaProfile[] = ["mag", "mag-modern", "tivimate", "chrome-stb"];
+
+export function resolveStalkerUserAgent(profile?: StalkerUaProfile, customUa?: string): string {
+  switch (profile) {
+    case "chrome-stb":
+      return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    case "tivimate":
+      return "TiviMate/5.1.5 (Linux; Android 12; TV Box)";
+    case "mag-modern":
+      return "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 4 rev: 2738 Mobile Safari/533.3";
+    case "mag":
+      return "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
+    default:
+      return customUa || "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
+  }
+}
 
 function portalApiUrl(portal: PortalConfig, apiPath?: string): string {
   const chosen = apiPath || portal.apiPath || CANDIDATE_API_PATHS[0];
@@ -44,13 +63,27 @@ function portalReferer(portal: PortalConfig, apiPath?: string): string {
   return `${portal.protocol}://${portal.host}/c/`;
 }
 
-export function buildStalkerHeaders(portal: PortalConfig, token = "", apiPath?: string): Record<string, string> {
+export function buildStalkerHeaders(
+  portal: PortalConfig,
+  token = "",
+  apiPath?: string,
+  uaProfileOverride?: StalkerUaProfile
+): Record<string, string> {
+  const activeProfile = uaProfileOverride || portal.uaProfile;
+  const linkType =
+    portal.linkType ||
+    (activeProfile === "tivimate" || activeProfile === "mag-modern" ? "Ethernet" : "WiFi");
+  const tz = portal.timezone || "GMT";
   const headers: Record<string, string> = {
-    Cookie: `mac=${portal.mac}; stb_lang=en; timezone=GMT`,
+    Cookie: `mac=${portal.mac}; stb_lang=en; timezone=${tz}`,
     Referer: portalReferer(portal, apiPath),
-    "User-Agent": portal.userAgent,
-    "X-User-Agent": `Model: ${portal.stbType}; Link: WiFi`,
-    Accept: "application/json, text/javascript, */*; q=0.01",
+    "User-Agent": resolveStalkerUserAgent(activeProfile, portal.userAgent),
+    "X-User-Agent": `Model: ${portal.stbType}; Link: ${linkType}`,
+    Accept:
+      activeProfile === "chrome-stb"
+        ? "application/json, text/javascript, */*; q=0.01"
+        : "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
   };
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
@@ -92,18 +125,23 @@ async function stalkerGetJson<T>(
   token: string,
   proxyOpts: ProxyFetchOptions,
   logger?: RequestLogger,
-  apiPathOverride?: string
+  apiPathOverride?: string,
+  opts?: { uaProfile?: StalkerUaProfile; usePost?: boolean }
 ): Promise<{ data: StalkerJsonResponse<T>; usedProxy: string | null; status: number; apiPath: string }> {
   const apiPath = apiPathOverride || portal.apiPath || CANDIDATE_API_PATHS[0];
-  const url = `${portalApiUrl(portal, apiPath)}?${query}`;
-  const res = await proxyFetch(
-    env,
-    ctx,
-    url,
-    { headers: buildStalkerHeaders(portal, token, apiPath) },
-    proxyOpts,
-    logger
-  );
+  const baseUrl = portalApiUrl(portal, apiPath);
+  const usePost = opts?.usePost ?? Boolean(portal.usePost);
+  const baseHeaders = buildStalkerHeaders(portal, token, apiPath, opts?.uaProfile);
+  const url = usePost ? baseUrl : `${baseUrl}?${query}`;
+  const init: RequestInit = usePost
+    ? {
+        method: "POST",
+        headers: { ...baseHeaders, "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+        body: query,
+      }
+    : { headers: baseHeaders };
+
+  const res = await proxyFetch(env, ctx, url, init, proxyOpts, logger);
   if (!res.response.ok) {
     throw new Error(`Stalker API HTTP ${res.response.status} ${res.response.statusText}`);
   }
@@ -269,7 +307,23 @@ export async function createFreshSession(
   proxyOpts: ProxyFetchOptions,
   logger?: RequestLogger
 ): Promise<StalkerSession> {
-  const { hwVersion, hwVersion2 } = await generateHardwareVersions(portal.mac, portal.serial);
+  const autoIds = portal.autoDeviceIds !== false;
+  const computed = autoIds
+    ? await computeStalkerDeviceInfo(portal.mac, {
+        serial: portal.serial,
+        deviceId: portal.deviceId,
+        deviceId2: portal.deviceId2,
+        signature: portal.signature,
+      })
+    : {
+        sn: portal.serial,
+        snCut: portal.serial,
+        deviceId: portal.deviceId,
+        deviceId2: portal.deviceId2,
+        signature: portal.signature || "",
+      };
+
+  const { hwVersion, hwVersion2 } = await generateHardwareVersions(portal.mac, computed.snCut || portal.serial);
   portal.hwVersion = hwVersion;
   portal.hwVersion2 = hwVersion2;
 
@@ -283,37 +337,48 @@ export async function createFreshSession(
     pathCandidates.push(...CANDIDATE_API_PATHS);
   }
 
-  // Step 1: initial handshake with automatic API-path detection
+  // Step 1: initial handshake with automatic API-path & prehash=0 detection
+  const handshakeQueries = [
+    "type=stb&action=handshake&token=&prehash=0&JsHttpRequest=1-xml",
+    "type=stb&action=handshake&token=&JsHttpRequest=1-xml",
+  ];
   let hs1: Awaited<ReturnType<typeof stalkerGetJson<{ token?: string }>>> | null = null;
   let activeApiPath = pathCandidates[0];
   let lastError = "Portal handshake did not return an initial token";
 
   for (const candidate of pathCandidates) {
-    try {
-      const attempt = await stalkerGetJson<{ token?: string }>(
-        env,
-        ctx,
-        portal,
-        "type=stb&action=handshake&token=&JsHttpRequest=1-xml",
-        "",
-        proxyOpts,
-        logger,
-        candidate
-      );
-      if (attempt.data.js?.token) {
-        hs1 = attempt;
-        activeApiPath = candidate;
-        portal.apiPath = candidate;
-        if (candidate !== cachedPath) {
-          await saveCachedApiPath(env, ctx, portal, candidate);
+    let stopPath = false;
+    for (const hsQuery of handshakeQueries) {
+      try {
+        const attempt = await stalkerGetJson<{ token?: string }>(
+          env,
+          ctx,
+          portal,
+          hsQuery,
+          "",
+          proxyOpts,
+          logger,
+          candidate
+        );
+        if (attempt.data.js?.token) {
+          hs1 = attempt;
+          activeApiPath = candidate;
+          portal.apiPath = candidate;
+          if (candidate !== cachedPath) {
+            await saveCachedApiPath(env, ctx, portal, candidate);
+          }
+          stopPath = true;
+          break;
         }
-        break;
+        lastError = `Portal handshake returned empty token on ${candidate}`;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        logger?.warn("handshake_path_attempt_failed", { apiPath: candidate, error: lastError });
+        // Move straight to next path on 404/405
+        if (/HTTP\s+(404|405)/i.test(lastError)) break;
       }
-      lastError = `Portal handshake returned empty token on ${candidate}`;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-      logger?.warn("handshake_path_attempt_failed", { apiPath: candidate, error: lastError });
     }
+    if (stopPath && hs1) break;
   }
 
   if (!hs1 || !hs1.data.js?.token) {
@@ -321,7 +386,7 @@ export async function createFreshSession(
   }
   const initialToken = hs1.data.js.token;
 
-  // Step 2: get_profile (authenticate STB)
+  // Step 2: get_profile (authenticate STB with computed or explicit device identifiers)
   const metrics = encodeURIComponent(
     JSON.stringify({
       mac: portal.mac,
@@ -335,10 +400,10 @@ export async function createFreshSession(
   const profileQuery =
     `type=stb&action=get_profile` +
     `&hd=1&ver=ImageDescription:%200.2.18-r14-pub-250;%20PORTAL%20version:%205.5.0;%20API%20Version:%20328;` +
-    `&num_banks=2&sn=${encodeURIComponent(portal.serial)}` +
+    `&num_banks=2&sn=${encodeURIComponent(computed.snCut)}` +
     `&stb_type=${encodeURIComponent(portal.stbType)}&client_type=STB&image_version=218&video_out=hdmi` +
-    `&device_id=${encodeURIComponent(portal.deviceId)}&device_id2=${encodeURIComponent(portal.deviceId2)}` +
-    `&signature=&auth_second_step=1&hw_version=${encodeURIComponent(hwVersion)}` +
+    `&device_id=${encodeURIComponent(computed.deviceId)}&device_id2=${encodeURIComponent(computed.deviceId2)}` +
+    `&signature=${encodeURIComponent(computed.signature)}&auth_second_step=1&hw_version=${encodeURIComponent(hwVersion)}` +
     `&not_valid_token=0&metrics=${metrics}` +
     `&hw_version_2=${encodeURIComponent(hwVersion2)}&api_signature=${encodeURIComponent(portal.apiSignature)}` +
     `&prehash=&JsHttpRequest=1-xml`;
@@ -364,26 +429,28 @@ export async function createFreshSession(
     logger?.warn("get_profile_failed", { error: err instanceof Error ? err.message : String(err) });
   }
 
-  // Step 3: optional second handshake WITH Bearer token; keep initialToken if portal rejects or omits rotation
+  // Step 3: optional second handshake WITH Bearer token; skip when portal.skipSecondHandshake is true
   let finalToken = initialToken;
-  try {
-    const hs2 = await stalkerGetJson<{ token?: string }>(
-      env,
-      ctx,
-      portal,
-      `type=stb&action=handshake&token=${encodeURIComponent(initialToken)}&JsHttpRequest=1-xml`,
-      initialToken,
-      proxyOpts,
-      logger,
-      activeApiPath
-    );
-    if (hs2.data.js?.token) {
-      finalToken = hs2.data.js.token;
+  if (!portal.skipSecondHandshake) {
+    try {
+      const hs2 = await stalkerGetJson<{ token?: string }>(
+        env,
+        ctx,
+        portal,
+        `type=stb&action=handshake&token=${encodeURIComponent(initialToken)}&JsHttpRequest=1-xml`,
+        initialToken,
+        proxyOpts,
+        logger,
+        activeApiPath
+      );
+      if (hs2.data.js?.token) {
+        finalToken = hs2.data.js.token;
+      }
+    } catch (err) {
+      logger?.warn("second_handshake_fallback", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
-  } catch (err) {
-    logger?.warn("second_handshake_fallback", {
-      error: err instanceof Error ? err.message : String(err),
-    });
   }
 
   // Step 4: account_info
@@ -484,6 +551,46 @@ export async function getGenres(
   return { genres: res.value, cached: res.hit };
 }
 
+async function fetchOrderedChannels(
+  env: AppEnv,
+  ctx: ExecutionContext | null,
+  portal: PortalConfig,
+  token: string,
+  proxyOpts: ProxyFetchOptions,
+  logger?: RequestLogger,
+  maxPages = 20
+): Promise<Array<Record<string, unknown>>> {
+  const all: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  for (let page = 1; page <= maxPages; page++) {
+    const query = `type=itv&action=get_ordered_list&genre=*&force_ch_link_check=&fav=0&sortby=number&hd=0&p=${page}&JsHttpRequest=1-xml`;
+    const api = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
+      env,
+      ctx,
+      portal,
+      query,
+      token,
+      proxyOpts,
+      logger
+    );
+    const list = Array.isArray(api.data.js?.data) ? api.data.js!.data : [];
+    if (list.length === 0) break;
+    let added = 0;
+    for (const item of list) {
+      const key = String(item.id ?? item.cmd ?? `${page}-${added}`);
+      if (!seen.has(key)) {
+        seen.add(key);
+        all.push(item);
+        added++;
+      }
+    }
+    if (added === 0) break;
+    const total = Number(api.data.js?.total_items ?? 0);
+    if (total > 0 && all.length >= total) break;
+  }
+  return all;
+}
+
 export async function getChannels(
   env: AppEnv,
   ctx: ExecutionContext | null,
@@ -504,25 +611,53 @@ export async function getChannels(
     ttl,
     bypass,
     async () => {
-      const [channelsApi, genresResult] = await Promise.all([
-        stalkerGetJson<{ data?: Array<Record<string, unknown>> }>(
-          env,
-          ctx,
-          portal,
-          "type=itv&action=get_all_channels&JsHttpRequest=1-xml",
-          token,
-          proxyOpts,
-          logger
-        ),
-        getGenres(env, ctx, portal, portalKey, token, proxyOpts, bypass, logger),
-      ]);
+      const syncMode = portal.channelSyncMode || "auto";
+      const genresPromise = getGenres(env, ctx, portal, portalKey, token, proxyOpts, bypass, logger).catch(() => ({
+        genres: [] as Genre[],
+        cached: false,
+      }));
 
+      let rawItems: Array<Record<string, unknown>> = [];
+      let allErr: Error | null = null;
+
+      if (syncMode !== "ordered") {
+        try {
+          const channelsApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>> }>(
+            env,
+            ctx,
+            portal,
+            "type=itv&action=get_all_channels&JsHttpRequest=1-xml",
+            token,
+            proxyOpts,
+            logger
+          );
+          rawItems = Array.isArray(channelsApi.data.js?.data) ? channelsApi.data.js!.data : [];
+        } catch (err) {
+          allErr = err instanceof Error ? err : new Error(String(err));
+          logger?.warn("get_all_channels_failed", { error: allErr.message, syncMode });
+        }
+      }
+
+      if (rawItems.length === 0 && syncMode !== "all") {
+        try {
+          rawItems = await fetchOrderedChannels(env, ctx, portal, token, proxyOpts, logger, 20);
+          logger?.info("get_ordered_list_fallback_result", { count: rawItems.length });
+        } catch (err) {
+          if (allErr) throw allErr;
+          throw err;
+        }
+      }
+
+      if (rawItems.length === 0 && allErr) {
+        throw allErr;
+      }
+
+      const genresResult = await genresPromise;
       const groupMap = new Map<string, string>();
       for (const g of genresResult.genres) {
         groupMap.set(String(g.id), g.title || "Other");
       }
 
-      const rawItems = Array.isArray(channelsApi.data.js?.data) ? channelsApi.data.js!.data : [];
       const channels: Channel[] = rawItems.map((item, idx) => {
         const id = String(item.id ?? idx + 1);
         const name = String(item.name || "Unknown");
@@ -549,6 +684,183 @@ export async function getChannels(
   );
 
   return { channels: res.value.channels, genres: res.value.genres, cached: res.hit };
+}
+
+export interface DiagnoseCheck {
+  step: string;
+  apiPath: string;
+  uaProfile: StalkerUaProfile;
+  method: "GET" | "POST";
+  ok: boolean;
+  status?: number;
+  detail: string;
+  channelCount?: number;
+}
+
+/**
+ * Probes combinations of API path, UA profile, GET/POST, autoDeviceIds, skipSecondHandshake,
+ * and get_all_channels vs get_ordered_list to recommend a working config for stubborn portals.
+ */
+export async function diagnosePortal(
+  env: AppEnv,
+  ctx: ExecutionContext | null,
+  portal: PortalConfig,
+  proxyOpts: ProxyFetchOptions,
+  logger?: RequestLogger
+): Promise<{
+  ok: boolean;
+  checks: DiagnoseCheck[];
+  recommendedPatch: Partial<PortalConfig> | null;
+  summary: string;
+}> {
+  const checks: DiagnoseCheck[] = [];
+  const uaProfilesToTry: StalkerUaProfile[] = portal.uaProfile
+    ? [portal.uaProfile, ...ALL_UA_PROFILES.filter((u) => u !== portal.uaProfile)]
+    : ["mag", "tivimate", "chrome-stb"];
+
+  let winningPath = "";
+  let winningUa: StalkerUaProfile = portal.uaProfile || "mag";
+  let winningPost = false;
+  let winningToken = "";
+
+  // 1. Discover working handshake (apiPath × uaProfile × GET/POST)
+  for (const apiPath of CANDIDATE_API_PATHS) {
+    let found = false;
+    for (const uaProfile of uaProfilesToTry.slice(0, 3)) {
+      for (const usePost of [false, true]) {
+        const method = usePost ? "POST" : "GET";
+        try {
+          const res = await stalkerGetJson<{ token?: string }>(
+            env,
+            ctx,
+            portal,
+            "type=stb&action=handshake&token=&prehash=0&JsHttpRequest=1-xml",
+            "",
+            proxyOpts,
+            logger,
+            apiPath,
+            { uaProfile, usePost }
+          );
+          const token = res.data.js?.token || "";
+          if (token) {
+            checks.push({ step: "handshake", apiPath, uaProfile, method, ok: true, status: res.status, detail: "Token received" });
+            winningPath = apiPath;
+            winningUa = uaProfile;
+            winningPost = usePost;
+            winningToken = token;
+            found = true;
+            break;
+          }
+          checks.push({ step: "handshake", apiPath, uaProfile, method, ok: false, status: res.status, detail: "Empty token" });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          checks.push({ step: "handshake", apiPath, uaProfile, method, ok: false, detail: msg.slice(0, 90) });
+          if (/HTTP\s+(404|405)/i.test(msg)) {
+            if (!usePost) continue;
+            break;
+          }
+        }
+        // Only try POST if GET returned a 403/405/non-JSON
+        if (!usePost && checks[checks.length - 1] && /HTTP\s+404/i.test(checks[checks.length - 1].detail)) break;
+      }
+      if (found) break;
+    }
+    if (found) break;
+  }
+
+  if (!winningToken) {
+    return {
+      ok: false,
+      checks,
+      recommendedPatch: null,
+      summary: "No handshake token returned across tested API paths & UA profiles. Portal likely blocks Cloudflare IPs — try a private CUSTOM_PROXY_URL or proxy_first mode.",
+    };
+  }
+
+  // 2. Test get_profile with auto-computed device IDs
+  const tempPortal: PortalConfig = {
+    ...portal,
+    apiPath: winningPath,
+    uaProfile: winningUa,
+    usePost: winningPost,
+    autoDeviceIds: true,
+  };
+  const computed = await computeStalkerDeviceInfo(portal.mac, {
+    serial: portal.serial,
+    deviceId: portal.deviceId,
+    deviceId2: portal.deviceId2,
+    signature: portal.signature,
+  });
+  const { hwVersion, hwVersion2 } = await generateHardwareVersions(portal.mac, computed.snCut);
+  let profileStatus: string | number | undefined;
+  try {
+    const metrics = encodeURIComponent(JSON.stringify({ mac: portal.mac, model: "", type: "STB", uid: "", device: "", random: "" }));
+    const pq =
+      `type=stb&action=get_profile&hd=1&ver=ImageDescription:%200.2.18-r14-pub-250;%20PORTAL%20version:%205.5.0;%20API%20Version:%20328;` +
+      `&num_banks=2&sn=${encodeURIComponent(computed.snCut)}&stb_type=${encodeURIComponent(portal.stbType)}&client_type=STB&image_version=218&video_out=hdmi` +
+      `&device_id=${encodeURIComponent(computed.deviceId)}&device_id2=${encodeURIComponent(computed.deviceId2)}` +
+      `&signature=${encodeURIComponent(computed.signature)}&auth_second_step=1&hw_version=${encodeURIComponent(hwVersion)}` +
+      `&not_valid_token=0&metrics=${metrics}&hw_version_2=${encodeURIComponent(hwVersion2)}&api_signature=${encodeURIComponent(portal.apiSignature)}` +
+      `&prehash=&JsHttpRequest=1-xml`;
+    const profRes = await stalkerGetJson<StalkerProfile>(env, ctx, tempPortal, pq, winningToken, proxyOpts, logger, winningPath, { uaProfile: winningUa, usePost: winningPost });
+    profileStatus = profRes.data.js && !Array.isArray(profRes.data.js) ? profRes.data.js.status : undefined;
+    checks.push({ step: "get_profile", apiPath: winningPath, uaProfile: winningUa, method: winningPost ? "POST" : "GET", ok: true, status: profRes.status, detail: `status=${String(profileStatus ?? "ok")}` });
+  } catch (err) {
+    checks.push({ step: "get_profile", apiPath: winningPath, uaProfile: winningUa, method: winningPost ? "POST" : "GET", ok: false, detail: (err instanceof Error ? err.message : String(err)).slice(0, 90) });
+  }
+
+  // 3. Test get_all_channels vs get_ordered_list (page 1) WITHOUT 2nd handshake
+  let recommendedSync: "all" | "ordered" | "auto" = "auto";
+  let chCount = 0;
+  try {
+    const allRes = await stalkerGetJson<{ data?: Array<Record<string, unknown>> }>(
+      env, ctx, tempPortal, "type=itv&action=get_all_channels&JsHttpRequest=1-xml", winningToken, proxyOpts, logger, winningPath, { uaProfile: winningUa, usePost: winningPost }
+    );
+    const list = Array.isArray(allRes.data.js?.data) ? allRes.data.js!.data : [];
+    checks.push({ step: "get_all_channels", apiPath: winningPath, uaProfile: winningUa, method: winningPost ? "POST" : "GET", ok: list.length > 0, status: allRes.status, channelCount: list.length, detail: `${list.length} channels` });
+    if (list.length > 0) {
+      recommendedSync = "all";
+      chCount = list.length;
+    }
+  } catch (err) {
+    checks.push({ step: "get_all_channels", apiPath: winningPath, uaProfile: winningUa, method: winningPost ? "POST" : "GET", ok: false, detail: (err instanceof Error ? err.message : String(err)).slice(0, 90) });
+  }
+
+  if (chCount === 0) {
+    try {
+      const ordRes = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
+        env, ctx, tempPortal, "type=itv&action=get_ordered_list&genre=*&force_ch_link_check=&fav=0&sortby=number&hd=0&p=1&JsHttpRequest=1-xml", winningToken, proxyOpts, logger, winningPath, { uaProfile: winningUa, usePost: winningPost }
+      );
+      const list = Array.isArray(ordRes.data.js?.data) ? ordRes.data.js!.data : [];
+      const total = Number(ordRes.data.js?.total_items ?? list.length) || list.length;
+      checks.push({ step: "get_ordered_list", apiPath: winningPath, uaProfile: winningUa, method: winningPost ? "POST" : "GET", ok: list.length > 0, status: ordRes.status, channelCount: total, detail: `page 1: ${list.length} (total ~${total})` });
+      if (list.length > 0) {
+        recommendedSync = "ordered";
+        chCount = total;
+      }
+    } catch (err) {
+      checks.push({ step: "get_ordered_list", apiPath: winningPath, uaProfile: winningUa, method: winningPost ? "POST" : "GET", ok: false, detail: (err instanceof Error ? err.message : String(err)).slice(0, 90) });
+    }
+  }
+
+  const patch: Partial<PortalConfig> = {
+    apiPath: winningPath,
+    uaProfile: winningUa,
+    usePost: winningPost,
+    autoDeviceIds: true,
+    skipSecondHandshake: chCount > 0,
+    channelSyncMode: recommendedSync,
+  };
+
+  return {
+    ok: chCount > 0,
+    checks,
+    recommendedPatch: patch,
+    summary:
+      chCount > 0
+        ? `Working config found! ${chCount} channels via ${winningPath} (${winningUa}, ${winningPost ? "POST" : "GET"}, ${recommendedSync}).`
+        : `Handshake OK via ${winningPath}, profile status=${String(profileStatus ?? "?")}, but channels returned empty/unauthorized — MAC may be inactive/expired on provider side or need matching serial/device_id.`,
+  };
 }
 
 export async function getVodCategories(
