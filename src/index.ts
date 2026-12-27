@@ -112,6 +112,40 @@ async function resolveSessionWithRetry(
   return getSession(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
 }
 
+function isAuthFailureError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /authorization failed|access denied|HTTP\s+(401|403)|invalid token|expired/i.test(msg);
+}
+
+async function runWithFreshSession<T>(
+  env: AppEnv,
+  ctx: ExecutionContext,
+  portal: PortalConfig,
+  portalKey: string,
+  proxyOpts: ReturnType<typeof resolveProxyOptions>,
+  forceRefresh: boolean,
+  logger: ReturnType<typeof createRequestLogger>,
+  fn: (session: Awaited<ReturnType<typeof getSession>>) => Promise<T>
+): Promise<{ session: Awaited<ReturnType<typeof getSession>>; result: T }> {
+  let session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
+  try {
+    const result = await fn(session);
+    return { session, result };
+  } catch (err) {
+    if (!forceRefresh && session.cached && isAuthFailureError(err)) {
+      logger.warn("cached_session_rejected_retrying_fresh", {
+        portalId: portal.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      await invalidateSession(env, portalKey);
+      session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, true, logger);
+      const result = await fn(session);
+      return { session, result };
+    }
+    throw err;
+  }
+}
+
 async function handleVodOrLiveStream(
   request: Request,
   env: AppEnv,
@@ -670,8 +704,16 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
 
   // Live channels JSON API
   if (path === "/api/channels") {
-    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
-    const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, forceRefresh, logger);
+    const { session, result: bundle } = await runWithFreshSession(
+      env,
+      ctx,
+      portal,
+      portalKey,
+      proxyOpts,
+      forceRefresh,
+      logger,
+      (s) => getChannels(env, ctx, portal, portalKey, s.token, proxyOpts, forceRefresh, logger)
+    );
     return jsonResponse(
       {
         total: bundle.channels.length,
@@ -688,22 +730,31 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
   // VOD / Series JSON APIs
   if (path === "/api/vod" || path === "/api/series") {
     const kind: "vod" | "series" = path === "/api/series" ? "series" : "vod";
-    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
-    const data = await getVodList(
+    const { result: data } = await runWithFreshSession(
       env,
       ctx,
       portal,
       portalKey,
-      session.token,
       proxyOpts,
-      {
-        type: kind,
-        category: url.searchParams.get("category") || "*",
-        page: Number.parseInt(url.searchParams.get("page") || "1", 10) || 1,
-        search: url.searchParams.get("search") || "",
-        bypass: forceRefresh,
-      },
-      logger
+      forceRefresh,
+      logger,
+      (s) =>
+        getVodList(
+          env,
+          ctx,
+          portal,
+          portalKey,
+          s.token,
+          proxyOpts,
+          {
+            type: kind,
+            category: url.searchParams.get("category") || "*",
+            page: Number.parseInt(url.searchParams.get("page") || "1", 10) || 1,
+            search: url.searchParams.get("search") || "",
+            bypass: forceRefresh,
+          },
+          logger
+        )
     );
     return jsonResponse(data, 200, { "X-Cache-Status": data.cached ? "HIT" : "MISS" });
   }
@@ -712,7 +763,6 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
   if (path === "/api/series/episodes") {
     const seriesId = url.searchParams.get("id")?.trim();
     if (!seriesId) return jsonResponse({ error: "Missing ?id= series ID" }, 400);
-    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
     const dummySeries: VodItem = {
       id: seriesId,
       name: url.searchParams.get("name") || `Series ${seriesId}`,
@@ -722,7 +772,16 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       logo: "",
       isSeries: true,
     };
-    const episodes = await getSeriesEpisodes(env, ctx, portal, session.token, proxyOpts, dummySeries, logger);
+    const { result: episodes } = await runWithFreshSession(
+      env,
+      ctx,
+      portal,
+      portalKey,
+      proxyOpts,
+      forceRefresh,
+      logger,
+      (s) => getSeriesEpisodes(env, ctx, portal, s.token, proxyOpts, dummySeries, logger)
+    );
     return jsonResponse({ seriesId, count: episodes.length, episodes });
   }
 
@@ -730,8 +789,16 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
   if (path === "/api/epg") {
     const chId = url.searchParams.get("ch_id")?.trim();
     if (!chId) return jsonResponse({ error: "Missing ?ch_id= channel ID" }, 400);
-    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, false, logger);
-    const programs = await getShortEpg(env, ctx, portal, session.token, proxyOpts, chId, 12, logger);
+    const { result: programs } = await runWithFreshSession(
+      env,
+      ctx,
+      portal,
+      portalKey,
+      proxyOpts,
+      false,
+      logger,
+      (s) => getShortEpg(env, ctx, portal, s.token, proxyOpts, chId, 12, logger)
+    );
     return jsonResponse({ channelId: chId, count: programs.length, programs });
   }
 
@@ -746,62 +813,74 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
             ? "all"
             : "live";
 
-    const session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, forceRefresh, logger);
     const options = parsePlaylistOptions(url, env, type, resolved.queryCreds);
     const clientIp = request.headers.get("CF-Connecting-IP") || "Unknown";
 
-    let channels = undefined;
-    let vodItems: VodItem[] | undefined = undefined;
-    let episodes: SeriesEpisode[] | undefined = undefined;
-    let cached = session.cached;
+    const { session, result: playlistData } = await runWithFreshSession(
+      env,
+      ctx,
+      portal,
+      portalKey,
+      proxyOpts,
+      forceRefresh,
+      logger,
+      async (s) => {
+        let channels = undefined;
+        let vodItems: VodItem[] | undefined = undefined;
+        let episodes: SeriesEpisode[] | undefined = undefined;
+        let cached = s.cached;
 
-    if (type === "live" || type === "all") {
-      const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, forceRefresh, logger);
-      channels = bundle.channels;
-      cached = bundle.cached;
-    }
-
-    if (type === "vod" || type === "all") {
-      const vodPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
-      const vodRes = await getVodList(
-        env,
-        ctx,
-        portal,
-        portalKey,
-        session.token,
-        proxyOpts,
-        { type: "vod", category: url.searchParams.get("category") || "*", page: vodPage, search: options.search || "", bypass: forceRefresh },
-        logger
-      );
-      vodItems = vodRes.items;
-      cached = vodRes.cached;
-    }
-
-    if (type === "series" || type === "all") {
-      const seriesPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
-      const seriesRes = await getVodList(
-        env,
-        ctx,
-        portal,
-        portalKey,
-        session.token,
-        proxyOpts,
-        { type: "series", category: url.searchParams.get("category") || "*", page: seriesPage, search: options.search || "", bypass: forceRefresh },
-        logger
-      );
-      // Expand episodes for the first few series so playlists stay fast within Worker limits
-      const maxExpand = type === "series" ? 5 : 2;
-      const expanded: SeriesEpisode[] = [];
-      for (const s of seriesRes.items.slice(0, maxExpand)) {
-        try {
-          const eps = await getSeriesEpisodes(env, ctx, portal, session.token, proxyOpts, s, logger);
-          expanded.push(...eps);
-        } catch (err) {
-          logger.warn("series_expand_failed", { seriesId: s.id, error: err instanceof Error ? err.message : String(err) });
+        if (type === "live" || type === "all") {
+          const bundle = await getChannels(env, ctx, portal, portalKey, s.token, proxyOpts, forceRefresh, logger);
+          channels = bundle.channels;
+          cached = bundle.cached;
         }
+
+        if (type === "vod" || type === "all") {
+          const vodPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
+          const vodRes = await getVodList(
+            env,
+            ctx,
+            portal,
+            portalKey,
+            s.token,
+            proxyOpts,
+            { type: "vod", category: url.searchParams.get("category") || "*", page: vodPage, search: options.search || "", bypass: forceRefresh },
+            logger
+          );
+          vodItems = vodRes.items;
+          cached = vodRes.cached;
+        }
+
+        if (type === "series" || type === "all") {
+          const seriesPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
+          const seriesRes = await getVodList(
+            env,
+            ctx,
+            portal,
+            portalKey,
+            s.token,
+            proxyOpts,
+            { type: "series", category: url.searchParams.get("category") || "*", page: seriesPage, search: options.search || "", bypass: forceRefresh },
+            logger
+          );
+          const maxExpand = type === "series" ? 5 : 2;
+          const expanded: SeriesEpisode[] = [];
+          for (const item of seriesRes.items.slice(0, maxExpand)) {
+            try {
+              const eps = await getSeriesEpisodes(env, ctx, portal, s.token, proxyOpts, item, logger);
+              expanded.push(...eps);
+            } catch (err) {
+              logger.warn("series_expand_failed", { seriesId: item.id, error: err instanceof Error ? err.message : String(err) });
+            }
+          }
+          episodes = expanded;
+        }
+
+        return { channels, vodItems, episodes, cached };
       }
-      episodes = expanded;
-    }
+    );
+    const { channels, vodItems, episodes, cached } = playlistData;
 
     const m3u = generateM3U({
       origin: url.origin,

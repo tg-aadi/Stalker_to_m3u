@@ -1366,7 +1366,9 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           '<div class="table-wrap" style="margin-bottom:12px;"><table><thead><tr><th>Step</th><th>Path</th><th>UA / Method</th><th>Result</th><th>Detail</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
           (res.recommendedPatch && res.portal?.source === "kv"
             ? '<button id="applyDiagFixBtn" class="btn-primary">Apply Recommended Fix to KV</button>'
-            : '<button class="btn-sm" onclick="document.getElementById(\'modalCloseBtn\').click()">Done</button>');
+            : '<button id="diagDoneBtn" class="btn-sm">Done</button>');
+        const doneBtn = $("diagDoneBtn");
+        if (doneBtn) doneBtn.addEventListener("click", closeModal);
         const applyBtn = $("applyDiagFixBtn");
         if (applyBtn) {
           applyBtn.addEventListener("click", async () => {
