@@ -96,6 +96,83 @@ export function normalizeGeonodeProxies(
   return nodes;
 }
 
+/**
+ * Parses plain-text proxy lists (such as Proxifly data.txt) containing lines like:
+ *   socks5://103.176.187.228:9090
+ *   http://1.2.3.4:8080
+ *   1.2.3.4:3128
+ */
+export function parseTextProxyList(
+  text: string,
+  opts: {
+    sourceUrl?: string;
+    sourceLabel?: string;
+    preferredProtocol?: ProxyProtocol | "";
+    countryFilter?: string;
+    defaultCountry?: string;
+    defaultProtocol?: ProxyProtocol;
+  } = {}
+): ProxyNode[] {
+  const detectedCountryMatch = (opts.sourceUrl || "").match(/\/countries\/([A-Z]{2})\//i);
+  const defaultCountry = (opts.defaultCountry || detectedCountryMatch?.[1] || "??").toUpperCase();
+  const sourceLabel = opts.sourceLabel || "proxifly";
+  const wantProto = opts.preferredProtocol ? opts.preferredProtocol.toLowerCase() : "";
+  const wantCountry = (opts.countryFilter || "").toUpperCase();
+
+  if (wantCountry && defaultCountry !== "??" && defaultCountry !== wantCountry) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const nodes: ProxyNode[] = [];
+  const lines = text.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+
+    let protocol: ProxyProtocol = opts.defaultProtocol || "http";
+    let hostPort = line;
+    const schemeMatch = line.match(/^(http|https|socks5|socks4):\/\/(.+)$/i);
+    if (schemeMatch) {
+      protocol = schemeMatch[1].toLowerCase() as ProxyProtocol;
+      hostPort = schemeMatch[2].trim();
+    }
+
+    // Strip any trailing path/auth noise
+    hostPort = hostPort.split("/")[0].trim();
+    const colon = hostPort.lastIndexOf(":");
+    if (colon <= 0) continue;
+    const ip = hostPort.slice(0, colon).trim();
+    const port = Number.parseInt(hostPort.slice(colon + 1).trim(), 10);
+    if (!ip || !Number.isInteger(port) || port <= 0 || port > 65535) continue;
+
+    if (wantProto && protocol !== wantProto) continue;
+    const key = `${protocol}://${ip}:${port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    nodes.push({
+      id: `${sourceLabel}:${key}`,
+      ip,
+      port,
+      protocol,
+      protocols: [protocol],
+      country: defaultCountry,
+      city: "",
+      anonymityLevel: "unknown",
+      latency: 0,
+      responseTime: 0,
+      speed: 0,
+      upTime: 80,
+      lastChecked: Math.floor(Date.now() / 1000),
+      source: sourceLabel,
+    });
+  }
+
+  return nodes;
+}
+
 export function buildGeonodeUrl(options: Pick<ProxyFetchOptions, "apiUrl" | "protocol" | "country">, limit = 50): string {
   const url = new URL(options.apiUrl || "https://proxylist.geonode.com/api/proxy-list");
   url.searchParams.set("limit", String(limit));
@@ -111,42 +188,105 @@ export function buildGeonodeUrl(options: Pick<ProxyFetchOptions, "apiUrl" | "pro
   return url.toString();
 }
 
+export const DEFAULT_PROXIFLY_IN_URL =
+  "https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/countries/IN/data.txt";
+
 export async function getProxyPool(
   env: AppEnv,
   ctx: ExecutionContext | null,
-  options: Pick<ProxyFetchOptions, "apiUrl" | "protocol" | "country" | "minUptime" | "cacheTtl">,
+  options: Pick<ProxyFetchOptions, "apiUrl" | "extraUrls" | "source" | "protocol" | "country" | "minUptime" | "cacheTtl">,
   forceRefresh = false,
   logger?: RequestLogger
-): Promise<{ proxies: ProxyNode[]; cached: boolean; sourceUrl: string }> {
-  const sourceUrl = buildGeonodeUrl(options, 60);
-  const cacheKey = `proxies:${options.protocol || "any"}:${options.country || "all"}:${options.minUptime}`;
+): Promise<{ proxies: ProxyNode[]; cached: boolean; sourceUrl: string; sources: string[] }> {
+  const sourceMode = options.source || "all";
+  const geonodeUrl = buildGeonodeUrl(options, 60);
+  const extraUrls = (options.extraUrls && options.extraUrls.length > 0)
+    ? options.extraUrls
+    : [DEFAULT_PROXIFLY_IN_URL];
+
+  const activeSources: string[] = [];
+  if (sourceMode === "all" || sourceMode === "geonode") activeSources.push(geonodeUrl);
+  if (sourceMode === "all" || sourceMode === "proxifly") activeSources.push(...extraUrls);
+
+  const primarySourceUrl = activeSources[0] || geonodeUrl;
+  const cacheKey = `proxies:v2:${sourceMode}:${options.protocol || "any"}:${options.country || "all"}:${options.minUptime}`;
 
   if (!forceRefresh) {
     const cached = await cacheGetJson<ProxyNode[]>(env, cacheKey);
     if (cached && cached.length > 0) {
-      return { proxies: cached, cached: true, sourceUrl };
+      return { proxies: cached, cached: true, sourceUrl: primarySourceUrl, sources: activeSources };
     }
   }
 
-  logger?.info("fetching_geonode_proxies", { sourceUrl });
-  const resp = await fetch(sourceUrl, {
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "Stalker-to-M3U-Worker/2.0",
-    },
-    signal: AbortSignal.timeout(8000),
-  });
+  const fetchedLists: ProxyNode[][] = [];
 
-  if (!resp.ok) {
-    throw new Error(`Geonode proxy API returned HTTP ${resp.status}`);
+  if (sourceMode === "all" || sourceMode === "geonode") {
+    try {
+      logger?.info("fetching_geonode_proxies", { sourceUrl: geonodeUrl });
+      const resp = await fetch(geonodeUrl, {
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "Stalker-to-M3U-Worker/2.0",
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as GeonodeResponse;
+        let nodes = normalizeGeonodeProxies(data.data ?? [], options.protocol, options.minUptime);
+        if (nodes.length === 0 && options.minUptime > 0) {
+          nodes = normalizeGeonodeProxies(data.data ?? [], options.protocol, 0);
+        }
+        nodes.forEach((n) => { n.source = "geonode"; });
+        fetchedLists.push(nodes);
+      }
+    } catch (err) {
+      logger?.warn("geonode_fetch_failed", { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
-  const data = (await resp.json()) as GeonodeResponse;
-  let proxies = normalizeGeonodeProxies(data.data ?? [], options.protocol, options.minUptime);
+  if (sourceMode === "all" || sourceMode === "proxifly") {
+    for (const textUrl of extraUrls) {
+      try {
+        logger?.info("fetching_text_proxy_list", { sourceUrl: textUrl });
+        const resp = await fetch(textUrl, {
+          headers: {
+            Accept: "text/plain",
+            "User-Agent": "Stalker-to-M3U-Worker/2.0",
+          },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (resp.ok) {
+          const text = await resp.text();
+          const nodes = parseTextProxyList(text, {
+            sourceUrl: textUrl,
+            sourceLabel: "proxifly",
+            preferredProtocol: options.protocol,
+            countryFilter: options.country,
+          });
+          fetchedLists.push(nodes);
+        }
+      } catch (err) {
+        logger?.warn("text_proxy_list_fetch_failed", {
+          sourceUrl: textUrl,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
 
-  // Relax minUptime if strict filter yields zero results
-  if (proxies.length === 0 && options.minUptime > 0) {
-    proxies = normalizeGeonodeProxies(data.data ?? [], options.protocol, 0);
+  // Merge and deduplicate across sources while interleaving so both Geonode & Proxifly are sampled
+  const seen = new Set<string>();
+  const proxies: ProxyNode[] = [];
+  const maxLen = fetchedLists.reduce((m, list) => Math.max(m, list.length), 0);
+  for (let i = 0; i < maxLen; i++) {
+    for (const list of fetchedLists) {
+      const node = list[i];
+      if (!node) continue;
+      const key = `${node.protocol}://${node.ip}:${node.port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      proxies.push(node);
+    }
   }
 
   if (proxies.length > 0) {
@@ -158,7 +298,7 @@ export async function getProxyPool(
     }
   }
 
-  return { proxies, cached: false, sourceUrl };
+  return { proxies, cached: false, sourceUrl: primarySourceUrl, sources: activeSources };
 }
 
 /**
@@ -497,6 +637,42 @@ async function socketToHttpResponse(
  * Fetches an HTTP(S) URL through a single Geonode HTTP/HTTPS or SOCKS5 proxy using cloudflare:sockets.
  * Note: Cloudflare Workers blocks outbound TCP to Cloudflare IP ranges and private/loopback addresses.
  */
+async function performSocks4aHandshake(
+  socket: Socket,
+  targetHost: string,
+  targetPort: number,
+  timeoutMs: number
+): Promise<void> {
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+  try {
+    const hostBytes = new TextEncoder().encode(targetHost);
+    // SOCKS4a CONNECT request: VER(4) CMD(1) DSTPORT(2) DSTIP(0.0.0.1) USERID(0) HOSTNAME(0)
+    const req = new Uint8Array(9 + hostBytes.length + 1);
+    req[0] = 0x04;
+    req[1] = 0x01;
+    req[2] = (targetPort >> 8) & 0xff;
+    req[3] = targetPort & 0xff;
+    req[4] = 0x00;
+    req[5] = 0x00;
+    req[6] = 0x00;
+    req[7] = 0x01;
+    req[8] = 0x00;
+    req.set(hostBytes, 9);
+    req[9 + hostBytes.length] = 0x00;
+
+    await writer.write(req);
+    const resp = await withTimeout(reader.read(), timeoutMs, "SOCKS4a connect");
+    if (!resp.value || resp.value.length < 2 || resp.value[1] !== 0x5a) {
+      const code = resp.value?.[1] ?? -1;
+      throw new Error(`SOCKS4a CONNECT failed with code 0x${code.toString(16)}`);
+    }
+  } finally {
+    reader.releaseLock();
+    writer.releaseLock();
+  }
+}
+
 async function fetchThroughProxyOnce(
   targetUrl: string,
   init: RequestInit,
@@ -514,7 +690,7 @@ async function fetchThroughProxyOnce(
 
   const rawSocket = connect(
     { hostname: proxy.ip, port: proxy.port },
-    { secureTransport: isHttps && proxy.protocol !== "http" && proxy.protocol !== "socks5" ? "on" : "starttls", allowHalfOpen: true }
+    { secureTransport: isHttps && proxy.protocol !== "http" && proxy.protocol !== "socks5" && proxy.protocol !== "socks4" ? "on" : "starttls", allowHalfOpen: true }
   );
 
   try {
@@ -522,6 +698,13 @@ async function fetchThroughProxyOnce(
 
     if (proxy.protocol === "socks5") {
       await performSocks5Handshake(rawSocket, url.hostname, targetPort, timeoutMs, proxy.username, proxy.password);
+      const activeSocket = isHttps ? rawSocket.startTls({ expectedServerHostname: url.hostname }) : rawSocket;
+      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers);
+      return await socketToHttpResponse(activeSocket, reqText, timeoutMs);
+    }
+
+    if (proxy.protocol === "socks4") {
+      await performSocks4aHandshake(rawSocket, url.hostname, targetPort, timeoutMs);
       const activeSocket = isHttps ? rawSocket.startTls({ expectedServerHostname: url.hostname }) : rawSocket;
       const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers);
       return await socketToHttpResponse(activeSocket, reqText, timeoutMs);

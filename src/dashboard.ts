@@ -674,6 +674,9 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         <a id="openUrlBtn" class="btn" target="_blank" rel="noopener">Open</a>
         <a id="downloadUrlBtn" class="btn" download="playlist.m3u8">Download</a>
       </div>
+      <p style="font-size:0.78rem;color:var(--muted);margin-top:10px;">
+        <strong>TiviMate tip:</strong> <code>/playlist.m3u8</code> only includes Live TV. To fetch Movies &amp; Shows in M3U mode, add <code>/vod.m3u8</code>, <code>/series.m3u8</code>, or <code>/all.m3u8</code> as separate playlists.
+      </p>
     </section>
 
     <!-- Explorer Tabs -->
@@ -682,7 +685,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         <button class="tab active" data-tab="live">📡 Live TV</button>
         <button class="tab" data-tab="vod">🎬 VOD Movies</button>
         <button class="tab" data-tab="series">📺 Series</button>
-        <button class="tab" data-tab="proxies">🛰 Geonode Proxies</button>
+        <button class="tab" data-tab="proxies">🛰 Proxies</button>
         <button class="tab" data-tab="hits" id="hitsTabBtn">🎯 Saved Hits</button>
       </div>
 
@@ -726,9 +729,15 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       <!-- Proxies Tab -->
       <div id="tab-proxies" class="hidden">
         <div class="toolbar">
+          <select id="proxySourceFilter" title="Proxy list source">
+            <option value="all">All (Geonode + Proxifly IN)</option>
+            <option value="proxifly">Proxifly IN</option>
+            <option value="geonode">Geonode API</option>
+          </select>
           <select id="proxyProtoFilter">
             <option value="http">HTTP</option>
             <option value="socks5">SOCKS5</option>
+            <option value="socks4">SOCKS4</option>
           </select>
           <select id="proxyCountryFilter">
             <option value="">All Countries</option>
@@ -748,7 +757,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           <button id="proxyRefreshBtn" class="btn-sm">Refresh Pool</button>
           <button id="proxyScanAllBtn" class="btn-primary btn-sm">🚀 Scan All Proxies</button>
           <button id="proxyStopScanBtn" class="btn-danger btn-sm hidden">Stop Scan</button>
-          <span class="pill" id="proxyMetaPill">Source: Geonode API</span>
+          <span class="pill" id="proxyMetaPill">Source: Geonode + Proxifly IN</span>
         </div>
         <div id="scanProgressWrap" class="hidden" style="margin-bottom:14px;padding:12px 14px;border-radius:12px;background:rgba(3,7,18,0.82);border:1px solid var(--border-strong);">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-family:var(--mono);font-size:0.78rem;margin-bottom:8px;">
@@ -760,7 +769,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           </div>
         </div>
         <p style="font-size:0.78rem;color:var(--muted);margin-bottom:12px;">
-          Pulls live public proxies from <code>proxylist.geonode.com/api/proxy-list</code> and caches them in Workers KV.
+          Merges live proxies from <code>proxylist.geonode.com/api/proxy-list</code> and <code>proxifly/free-proxy-list (IN)</code>, cached in Workers KV.
           <strong>Scan All Proxies</strong> tests every proxy in parallel batches and automatically saves every working hit (and pins the fastest one to the active portal) in <code>STALKER_KV</code>.
         </p>
         <div class="table-wrap">
@@ -768,6 +777,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             <thead>
               <tr>
                 <th>Proxy</th>
+                <th>Source</th>
                 <th>Protocol</th>
                 <th>Country</th>
                 <th>Anonymity</th>
@@ -777,7 +787,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
               </tr>
             </thead>
             <tbody id="proxyTableBody">
-              <tr><td colspan="7" class="empty">Click "Refresh Pool" or "Scan All Proxies" to start.</td></tr>
+              <tr><td colspan="8" class="empty">Click "Refresh Pool" or "Scan All Proxies" to start.</td></tr>
             </tbody>
           </table>
         </div>
@@ -1127,24 +1137,28 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
 
     async function loadProxies(refresh = false) {
       const tbody = $("proxyTableBody");
-      tbody.innerHTML = '<tr><td colspan="7" class="empty">Fetching Geonode proxy list...</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">Fetching proxy list...</td></tr>';
       try {
         const data = await apiFetch("/api/proxies", {
+          source: $("proxySourceFilter").value,
           protocol: $("proxyProtoFilter").value,
           country: $("proxyCountryFilter").value,
           refresh: refresh ? "1" : "",
         });
-        $("proxyMetaPill").textContent = (data.count || 0) + " proxies • " + (data.cached ? "KV HIT" : "FRESH");
+        const srcLabel = (data.source || $("proxySourceFilter").value || "all").toUpperCase();
+        $("proxyMetaPill").textContent = (data.count || 0) + " proxies • " + srcLabel + " • " + (data.cached ? "KV HIT" : "FRESH");
         const proxies = data.proxies || [];
         if (proxies.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="7" class="empty">No matching proxies returned by Geonode.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="8" class="empty">No matching proxies returned for this filter.</td></tr>';
           return;
         }
         tbody.innerHTML = "";
-        proxies.slice(0, 40).forEach((p) => {
+        proxies.slice(0, 80).forEach((p) => {
+          const src = (p.source || "geonode").toUpperCase();
           const tr = document.createElement("tr");
           tr.innerHTML =
             "<td>" + escapeHtml(p.ip + ":" + p.port) + "</td>" +
+            '<td><span class="badge ' + (src === "PROXIFLY" ? "green" : "") + '">' + escapeHtml(src) + "</span></td>" +
             '<td><span class="badge">' + escapeHtml(p.protocol.toUpperCase()) + "</span></td>" +
             "<td>" + escapeHtml(p.country + (p.city ? " · " + p.city : "")) + "</td>" +
             "<td>" + escapeHtml(p.anonymityLevel) + "</td>" +
@@ -1154,7 +1168,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           tbody.appendChild(tr);
         });
       } catch (err) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty">' + escapeHtml(err.message) + "</td></tr>";
+        tbody.innerHTML = '<tr><td colspan="8" class="empty">' + escapeHtml(err.message) + "</td></tr>";
       }
     }
 
@@ -1497,9 +1511,10 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       wrap.classList.remove("hidden");
       bar.style.width = "0%";
       hitsLabel.textContent = "0 hits saved";
-      label.textContent = "Loading Geonode proxy pool...";
+      label.textContent = "Loading proxy pool...";
       tbody.innerHTML = "";
 
+      const source = $("proxySourceFilter").value;
       const protocol = $("proxyProtoFilter").value;
       const country = $("proxyCountryFilter").value;
       const mode = $("proxyScanMode").value;
@@ -1515,6 +1530,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              source,
               protocol,
               country,
               mode,
@@ -1530,6 +1546,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           const items = res.results || [];
           items.forEach((item) => {
             const p = item.proxy;
+            const src = (p.source || "geonode").toUpperCase();
             if (item.hit) {
               totalHits += 1;
               if (!bestHit || item.durationMs < bestHit.durationMs) {
@@ -1539,6 +1556,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             const tr = document.createElement("tr");
             tr.innerHTML =
               "<td>" + escapeHtml(p.ip + ":" + p.port) + "</td>" +
+              '<td><span class="badge ' + (src === "PROXIFLY" ? "green" : "") + '">' + escapeHtml(src) + "</span></td>" +
               '<td><span class="badge">' + escapeHtml(p.protocol.toUpperCase()) + "</span></td>" +
               "<td>" + escapeHtml(p.country + (p.city ? " · " + p.city : "")) + "</td>" +
               "<td>" + escapeHtml(p.anonymityLevel) + "</td>" +
@@ -1776,6 +1794,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
     $("proxyRefreshBtn").addEventListener("click", () => loadProxies(true));
     $("proxyScanAllBtn").addEventListener("click", runProxyScanAll);
     $("proxyStopScanBtn").addEventListener("click", () => { state.stopScan = true; toast("Stopping after current batch..."); });
+    $("proxySourceFilter").addEventListener("change", () => loadProxies(false));
     $("proxyProtoFilter").addEventListener("change", () => loadProxies(false));
     $("proxyCountryFilter").addEventListener("change", () => loadProxies(false));
 

@@ -180,14 +180,18 @@ export interface ProxyNode {
   org?: string;
   username?: string;
   password?: string;
+  source?: string;
 }
 
 export type ProxyMode = "direct_first" | "proxy_first" | "direct_only";
+export type ProxySource = "all" | "geonode" | "proxifly";
 
 export interface ProxyFetchOptions {
   enabled: boolean;
   mode?: ProxyMode;
+  source?: ProxySource;
   apiUrl: string;
+  extraUrls?: string[];
   protocol: ProxyProtocol;
   country: string;
   minUptime: number;

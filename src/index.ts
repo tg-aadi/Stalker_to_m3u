@@ -181,6 +181,19 @@ async function handleVodOrLiveStream(
     return jsonResponse({ error: "No stream URL returned by portal" }, 502);
   }
 
+  let parsedStreamUrl: URL;
+  try {
+    parsedStreamUrl = new URL(streamUrl);
+  } catch {
+    return jsonResponse({ error: `Invalid stream URL returned by portal: ${streamUrl.slice(0, 120)}` }, 502);
+  }
+  if (parsedStreamUrl.origin === url.origin) {
+    return jsonResponse(
+      { error: `Portal returned a self-referencing stream URL (${parsedStreamUrl.pathname}); refusing redirect loop` },
+      502
+    );
+  }
+
   if (streamMode === "proxy") {
     return proxyMediaStream(env, ctx, request, streamUrl, {
       userAgent: customUa,
@@ -334,7 +347,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     });
   }
 
-  // Geonode proxy pool inspection & live test routes
+  // Multi-source proxy pool inspection & live test routes (Geonode + Proxifly IN)
   if (path === "/api/proxies") {
     const proxyOpts = resolveProxyOptions(env, url, null);
     const refresh = parseBool(url.searchParams.get("refresh"), false);
@@ -342,7 +355,9 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     return jsonResponse({
       count: pool.proxies.length,
       cached: pool.cached,
+      source: proxyOpts.source || "all",
       sourceUrl: pool.sourceUrl,
+      sources: pool.sources,
       proxies: pool.proxies,
     });
   }
@@ -413,8 +428,14 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     const pinFastest = body.pinFastest !== undefined ? Boolean(body.pinFastest) : parseBool(url.searchParams.get("pin"), true);
     const refreshPool = body.refresh !== undefined ? Boolean(body.refresh) : parseBool(url.searchParams.get("refresh"), false);
 
-    // Optional protocol/country/minUptime overrides
+    // Optional source/protocol/country/minUptime overrides
     const proxyOpts = resolveProxyOptions(env, url, null);
+    if (typeof body.source === "string" && body.source.trim()) {
+      const s = body.source.trim().toLowerCase();
+      if (s === "all" || s === "geonode" || s === "proxifly") {
+        proxyOpts.source = s;
+      }
+    }
     if (typeof body.protocol === "string" && body.protocol.trim()) {
       const p = body.protocol.trim().toLowerCase();
       if (p === "http" || p === "https" || p === "socks5" || p === "socks4") {
@@ -535,9 +556,11 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       mode: scanMode,
       portal: portalSummary,
       targetUrl: scanMode === "connectivity" ? targetUrl : undefined,
+      source: proxyOpts.source || "all",
       protocol: proxyOpts.protocol,
       country: proxyOpts.country,
       sourceUrl: pool.sourceUrl,
+      sources: pool.sources,
       poolCached: pool.cached,
       total,
       offset,

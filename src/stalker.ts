@@ -941,7 +941,7 @@ export async function getVodList(
       }
 
       const rawItems = Array.isArray(listApi.data.js?.data) ? listApi.data.js!.data : [];
-      const items: VodItem[] = rawItems.map((item, idx) => {
+      let items: VodItem[] = rawItems.map((item, idx) => {
         const catId = String(item.category_id || "");
         const name = String(item.name || item.o_name || "Untitled");
         return {
@@ -967,8 +967,62 @@ export async function getVodList(
         };
       });
 
-      const totalItems = Number(listApi.data.js?.total_items ?? items.length) || items.length;
-      return { items, categories, totalItems };
+      let totalItems = Number(listApi.data.js?.total_items ?? items.length) || items.length;
+      let effectiveCategories = categories;
+
+      // Many Stalker portals (e.g. Ditto, Fusion) store TV series inside type=vod with is_series=1
+      if (opts.type === "series" && items.length === 0) {
+        try {
+          const [vodCats, vodApi] = await Promise.all([
+            getVodCategories(env, ctx, portal, portalKey, token, proxyOpts, "vod", Boolean(opts.bypass), logger).catch(() => [] as VodCategory[]),
+            stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
+              env,
+              ctx,
+              portal,
+              `type=vod&action=get_ordered_list&category=${encodeURIComponent(category)}&p=${page}&search=${encodeURIComponent(search)}&sortby=added&JsHttpRequest=1-xml`,
+              token,
+              proxyOpts,
+              logger
+            ),
+          ]);
+          const vCatMap = new Map<string, string>();
+          for (const c of vodCats) vCatMap.set(String(c.id), c.title || "Series");
+          const vodRaw = Array.isArray(vodApi.data.js?.data) ? vodApi.data.js!.data : [];
+          const seriesLike = vodRaw.filter(
+            (it) => it.is_series === 1 || it.is_series === "1" || /series|show|serial/i.test(String(vCatMap.get(String(it.category_id || "")) || ""))
+          );
+          if (seriesLike.length > 0) {
+            effectiveCategories = vodCats.length > 0 ? vodCats : categories;
+            items = seriesLike.map((item, idx) => {
+              const catId = String(item.category_id || "");
+              const name = String(item.name || item.o_name || "Untitled");
+              return {
+                id: String(item.id ?? idx + 1),
+                name,
+                cmd: String(item.cmd || ""),
+                categoryId: catId,
+                groupTitle: vCatMap.get(catId) || "Series",
+                logo: normalizeLogoUrl(
+                  portal,
+                  item.screenshot_uri ? String(item.screenshot_uri) : item.logo ? String(item.logo) : "",
+                  "vod"
+                ),
+                year: item.year ? String(item.year) : undefined,
+                rating: item.rating_imdb ? String(item.rating_imdb) : undefined,
+                duration: item.time ? String(item.time) : undefined,
+                description: item.description ? String(item.description) : undefined,
+                hd: item.hd === 1 || item.hd === "1" || /\b(HD|FHD|4K|UHD)\b/i.test(name),
+                isSeries: true,
+              };
+            });
+            totalItems = Number(vodApi.data.js?.total_items ?? items.length) || items.length;
+          }
+        } catch (err) {
+          logger?.warn("series_vod_fallback_failed", { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
+      return { items, categories: effectiveCategories, totalItems };
     },
     (bundle) => bundle.items.length > 0
   );
@@ -985,18 +1039,36 @@ export async function getSeriesEpisodes(
   seriesItem: VodItem,
   logger?: RequestLogger
 ): Promise<SeriesEpisode[]> {
-  // Stalker portals store seasons/episodes via get_ordered_list with movie_id
+  // Stalker portals store seasons/episodes via get_ordered_list with movie_id (under either type=series or type=vod)
   const episodes: SeriesEpisode[] = [];
-  const seasonsApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>> }>(
-    env,
-    ctx,
-    portal,
-    `type=series&action=get_ordered_list&movie_id=${encodeURIComponent(seriesItem.id)}&season_id=0&episode_id=0&p=1&JsHttpRequest=1-xml`,
-    token,
-    proxyOpts,
-    logger
-  );
-  const seasons = Array.isArray(seasonsApi.data.js?.data) ? seasonsApi.data.js!.data : [];
+  let apiType: "series" | "vod" = "series";
+  let seasons: Array<Record<string, unknown>> = [];
+
+  for (const candidateType of ["series", "vod"] as const) {
+    try {
+      const seasonsApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>> }>(
+        env,
+        ctx,
+        portal,
+        `type=${candidateType}&action=get_ordered_list&movie_id=${encodeURIComponent(seriesItem.id)}&season_id=0&episode_id=0&p=1&JsHttpRequest=1-xml`,
+        token,
+        proxyOpts,
+        logger
+      );
+      const list = Array.isArray(seasonsApi.data.js?.data) ? seasonsApi.data.js!.data : [];
+      if (list.length > 0) {
+        apiType = candidateType;
+        seasons = list;
+        break;
+      }
+    } catch (err) {
+      logger?.warn("series_seasons_attempt_failed", {
+        type: candidateType,
+        seriesId: seriesItem.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 
   for (const season of seasons.slice(0, 12)) {
     const seasonId = String(season.id || "0");
@@ -1022,13 +1094,29 @@ export async function getSeriesEpisodes(
       continue;
     }
 
+    // Direct episode entry (some type=vod portals return episodes directly instead of season containers)
+    if (season.cmd && (season.series_number !== undefined || season.is_series === 0)) {
+      const n = Number(season.series_number ?? episodes.length + 1) || episodes.length + 1;
+      episodes.push({
+        id: `${seriesItem.id}:${seasonId}:${n}`,
+        seriesNumber: n,
+        seasonNumber,
+        name: `${seriesItem.name} S${String(seasonNumber).padStart(2, "0")}E${String(n).padStart(2, "0")}${season.name ? ` - ${String(season.name)}` : ""}`,
+        cmd: String(season.cmd),
+        categoryId: seriesItem.categoryId,
+        groupTitle: `Series | ${seriesItem.groupTitle}`,
+        logo: seriesItem.logo,
+      });
+      continue;
+    }
+
     // Fallback: query episodes for this season
     try {
       const epsApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>> }>(
         env,
         ctx,
         portal,
-        `type=series&action=get_ordered_list&movie_id=${encodeURIComponent(seriesItem.id)}&season_id=${encodeURIComponent(seasonId)}&p=1&JsHttpRequest=1-xml`,
+        `type=${apiType}&action=get_ordered_list&movie_id=${encodeURIComponent(seriesItem.id)}&season_id=${encodeURIComponent(seasonId)}&p=1&JsHttpRequest=1-xml`,
         token,
         proxyOpts,
         logger
@@ -1059,6 +1147,17 @@ export async function getSeriesEpisodes(
   return episodes;
 }
 
+function resolveReturnedStreamUrl(portal: PortalConfig, rawCmd: string): string {
+  const cleaned = rawCmd.replace(/^ffmpeg\s+/i, "").replace(/^ffrt\d?\s+/i, "").trim();
+  if (!cleaned) return "";
+  if (/^https?:\/\//i.test(cleaned)) return cleaned;
+  // Relative path returned by portal (e.g. /stream/vod/57237.mp4?token=...) — MUST resolve against portal origin, NEVER Worker origin!
+  if (cleaned.startsWith("/")) {
+    return `${portal.protocol}://${portal.host}${cleaned}`;
+  }
+  return cleaned;
+}
+
 export async function createStreamLink(
   env: AppEnv,
   ctx: ExecutionContext | null,
@@ -1072,22 +1171,48 @@ export async function createStreamLink(
   if (opts.type === "itv" && !cmd.includes("://") && !cmd.startsWith("ffrt")) {
     cmd = `ffrt http://localhost/ch/${opts.idOrCmd}`;
   }
-  const epParam = opts.episode ? `&series=${opts.episode}` : "";
-  const query = `type=${opts.type}&action=create_link&cmd=${encodeURIComponent(cmd)}${epParam}&JsHttpRequest=1-xml`;
 
-  const api = await stalkerGetJson<{ cmd?: string }>(
-    env,
-    ctx,
-    portal,
-    query,
-    token,
-    proxyOpts,
-    logger
-  );
-  const raw = (api.data.js?.cmd || "").trim();
-  if (!raw) return "";
-  // Strip ffmpeg/ffrt command prefixes returned by Stalker portals
-  return raw.replace(/^ffmpeg\s+/i, "").replace(/^ffrt\d?\s+/i, "").trim();
+  const attempts: Array<{ type: "itv" | "vod" | "series"; episode?: number }> = [
+    { type: opts.type, episode: opts.episode },
+  ];
+  // Many Stalker portals require type=vod for series create_link calls!
+  if (opts.type === "series") {
+    attempts.push({ type: "vod", episode: opts.episode });
+  } else if (opts.type === "vod" && !opts.episode && /\.mpg$/i.test(cmd)) {
+    attempts.push({ type: "vod", episode: 1 });
+  }
+
+  let lastErr: unknown = null;
+  for (const attempt of attempts) {
+    const epParam = attempt.episode ? `&series=${attempt.episode}` : "";
+    const extra = attempt.type === "itv" ? "" : "&forced_storage=0&disable_ad=0&download=0";
+    const query = `type=${attempt.type}&action=create_link&cmd=${encodeURIComponent(cmd)}${epParam}${extra}&JsHttpRequest=1-xml`;
+    try {
+      const api = await stalkerGetJson<{ cmd?: string }>(
+        env,
+        ctx,
+        portal,
+        query,
+        token,
+        proxyOpts,
+        logger
+      );
+      const raw = (api.data.js?.cmd || "").trim();
+      if (raw) {
+        return resolveReturnedStreamUrl(portal, raw);
+      }
+    } catch (err) {
+      lastErr = err;
+      logger?.warn("create_link_attempt_failed", {
+        type: attempt.type,
+        episode: attempt.episode,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (lastErr) throw lastErr;
+  return "";
 }
 
 export async function getShortEpg(

@@ -31,12 +31,15 @@ A feature-rich, modular **Cloudflare Workers** application (ES modules + TypeScr
   - Configure multiple named portals via `PORTALS_JSON` or dynamically via the dashboard (`POST /api/portals`, stored in KV)
   - Pass ad-hoc credentials via URL query params (`?host=...&mac=...`) when `ALLOW_QUERY_CREDENTIALS="true"`
   - Set `API_KEY` as a Wrangler secret to protect every API & playlist endpoint using constant-time SHA-256 verification (`?key=...`, `X-API-Key`, or `Authorization: Bearer ...`).
-- **Geonode Proxy Integration (`https://proxylist.geonode.com/api/proxy-list`)**:
-  - Fetches & caches live HTTP/SOCKS5 proxies in Workers KV
+- **Multi-Source Proxy Integration (Geonode + Proxifly IN)**:
+  - Merges & caches live `http`, `https`, `socks5`, and `socks4` (SOCKS4a) proxies in Workers KV from:
+    - Geonode API (`https://proxylist.geonode.com/api/proxy-list`)
+    - Proxifly India list (`https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/countries/IN/data.txt`) via `PROXY_EXTRA_URLS`
   - Routes upstream HTTP/HTTPS requests over `cloudflare:sockets` with automatic proxy rotation/failover (and optional direct fallback)
-  - Per-request overrides: `?proxy=1`, `?proxy=0`, `?proxy_country=US`, `?proxy_protocol=http|socks5`
+  - Per-request overrides: `?source=all|proxifly|geonode`, `?proxy=1`, `?proxy=0`, `?proxy_country=IN`, `?proxy_protocol=http|https|socks5|socks4`
   - Inspect & test proxies at `/api/proxies` and `/api/proxies/test?ip=...&port=...&protocol=http`
-  - **Note on public proxies**: Free public proxies from Geonode vary widely in uptime/speed, and Cloudflare Workers blocks outbound TCP sockets to private/loopback and Cloudflare IP ranges. Keep `PROXY_ENABLED="false"` for lowest latency and enable `?proxy=1` only when needed.
+  - **Note on TiviMate VOD & Series**: `/playlist.m3u8` only contains Live TV. Add `/vod.m3u8`, `/series.m3u8`, or `/all.m3u8` for Movies & Shows in M3U mode.
+  - **Note on public proxies**: Free public proxies vary widely in uptime/speed, and Cloudflare Workers blocks outbound TCP sockets to private/loopback and Cloudflare IP ranges. Keep `PROXY_ENABLED="false"` for lowest latency and enable `?proxy=1` only when needed.
 
 ---
 
@@ -132,9 +135,9 @@ test/
 | `GET /api/epg?ch_id=...` | Short EPG schedule for a channel |
 | `GET/POST/PATCH/DELETE /api/portals` | List, add, update advanced options, or remove portal profiles in KV |
 | `POST /api/portals/diagnose` | Probe API paths, UA profiles, GET/POST, auto device IDs, and `get_all_channels` vs `get_ordered_list` |
-| `GET /api/proxies` | Inspect/refresh cached Geonode proxy pool |
-| `GET /api/proxies/test` | Test a specific proxy (`?ip=...&port=...&protocol=http`) |
-| `POST /api/proxies/scan` | Batched proxy scanner (up to 6 concurrent); auto-saves hits & optionally pins fastest proxy to portal |
+| `GET /api/proxies` | Inspect/refresh cached proxy pool (`?source=all\|proxifly\|geonode`) |
+| `GET /api/proxies/test` | Test a specific proxy (`?ip=...&port=...&protocol=http\|https\|socks5\|socks4`) |
+| `POST /api/proxies/scan` | Batched proxy scanner (up to 6 concurrent, supports `source`); auto-saves hits & pins fastest proxy |
 | `GET/POST/DELETE /api/hits` | List, save, delete, or clear saved proxy hits in `STALKER_KV` |
 | `POST /api/hits/pin` | Pin a saved hit's proxy onto a portal ID (`preferredProxy`) |
 | `POST /api/hits/unpin` | Remove a pinned proxy from a portal ID |

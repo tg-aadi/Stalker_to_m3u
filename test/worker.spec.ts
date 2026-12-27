@@ -9,6 +9,7 @@ import {
   createChunkedDecoderStream,
   normalizeGeonodeProxies,
   parseHttpResponseHead,
+  parseTextProxyList,
 } from "../src/proxy";
 import { isAllowedUpstreamUrl, rewriteHlsManifest } from "../src/stream";
 import type { AppEnv, Channel, PortalConfig } from "../src/types";
@@ -262,6 +263,48 @@ describe("Geonode proxy helpers & HTTP tunnel parsers", () => {
 
     const text = await new Response(stream).text();
     expect(text).toBe("hello world");
+  });
+
+  it("parses Proxifly plain-text proxy lists with protocol/country filtering and dedupe", () => {
+    const sampleText = [
+      "# Proxifly sample",
+      "http://103.1.2.3:8080",
+      "http://103.1.2.3:8080",
+      "socks5://103.176.187.228:9090",
+      "socks4://103.5.6.7:4145",
+      "https://103.8.9.10:8443",
+      "invalid-line",
+    ].join("\n");
+    const sourceUrl =
+      "https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/countries/IN/data.txt";
+
+    const allIn = parseTextProxyList(sampleText, { sourceUrl, sourceLabel: "proxifly" });
+    expect(allIn).toHaveLength(4);
+    expect(allIn.every((n) => n.country === "IN" && n.source === "proxifly")).toBe(true);
+
+    const socks4Only = parseTextProxyList(sampleText, {
+      sourceUrl,
+      sourceLabel: "proxifly",
+      preferredProtocol: "socks4",
+      countryFilter: "IN",
+    });
+    expect(socks4Only.map((n) => `${n.protocol}://${n.ip}:${n.port}`)).toEqual(["socks4://103.5.6.7:4145"]);
+
+    const wrongCountry = parseTextProxyList(sampleText, {
+      sourceUrl,
+      sourceLabel: "proxifly",
+      countryFilter: "US",
+    });
+    expect(wrongCountry).toEqual([]);
+
+    const baseEnv = env as unknown as AppEnv;
+    const proxiflyOpts = resolveProxyOptions(
+      baseEnv,
+      new URL("https://example.com/api/proxies?source=proxifly"),
+      null
+    );
+    expect(proxiflyOpts.source).toBe("proxifly");
+    expect(proxiflyOpts.extraUrls?.[0]).toContain("proxifly/free-proxy-list");
   });
 });
 

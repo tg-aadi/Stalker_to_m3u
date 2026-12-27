@@ -35,9 +35,11 @@
     "TOKEN_CACHE_TTL": "1800",
     "PLAYLIST_CACHE_TTL": "900",
     "VOD_CACHE_TTL": "1800",
-    // Proxy configuration (uses https://proxylist.geonode.com/api/proxy-list)
+    // Proxy configuration (merges Geonode API + Proxifly IN list by default)
     "PROXY_ENABLED": "false",
+    "PROXY_SOURCE": "all",
     "PROXY_API_URL": "https://proxylist.geonode.com/api/proxy-list",
+    "PROXY_EXTRA_URLS": "https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/countries/IN/data.txt",
     "PROXY_PROTOCOL": "http",
     "PROXY_COUNTRY": "",
     "PROXY_MIN_UPTIME": "70",

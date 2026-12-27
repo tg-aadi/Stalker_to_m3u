@@ -422,10 +422,23 @@ export function resolveProxyOptions(
     .trim()
     .toUpperCase();
 
+  const qSource = (url.searchParams.get("source") || url.searchParams.get("proxy_source") || env.PROXY_SOURCE || "all")
+    .trim()
+    .toLowerCase();
+  const source: "all" | "geonode" | "proxifly" =
+    qSource === "geonode" || qSource === "proxifly" ? qSource : "all";
+
+  const extraUrls = (env.PROXY_EXTRA_URLS || "https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/countries/IN/data.txt")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.startsWith("http://") || s.startsWith("https://"));
+
   return {
     enabled,
     mode,
+    source,
     apiUrl: env.PROXY_API_URL || "https://proxylist.geonode.com/api/proxy-list",
+    extraUrls,
     protocol,
     country,
     minUptime: parseIntEnv(env.PROXY_MIN_UPTIME, 70, 0),
