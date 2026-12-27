@@ -519,7 +519,8 @@ export async function fetchThroughProxy(
     const reqText = buildRawHttpRequest(targetUrl, method, hostHeader, headers);
     return await socketToHttpResponse(rawSocket, reqText, timeoutMs);
   } catch (err) {
-    await rawSocket.close().catch(() => {});
+    // Fire-and-forget close so dead half-open sockets do not stall timeout handling
+    void rawSocket.close().catch(() => {});
     throw err;
   }
 }
