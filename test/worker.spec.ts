@@ -301,4 +301,89 @@ describe("Workers runtime KV & HTTP endpoints", () => {
     const found = json.portals.find((p) => p.id === "test-portal");
     expect(found?.macMasked).toBe("00:1A:79:**:**:33");
   });
+
+  it("saves, lists, pins, unpins, and deletes proxy hits in STALKER_KV", async () => {
+    const saveResp = await exports.default.fetch("https://example.com/api/hits", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "portal",
+        portalId: "test-portal",
+        portalName: "Test Portal",
+        portalHost: "demo.example.com:8080",
+        macMasked: "00:1A:79:**:**:33",
+        status: 200,
+        durationMs: 245,
+        tokenReceived: true,
+        expires: "2027-06-01",
+        proxy: {
+          id: "p1",
+          ip: "198.51.100.10",
+          port: 8080,
+          protocol: "http",
+          protocols: ["http"],
+          country: "DE",
+          city: "Berlin",
+          anonymityLevel: "elite",
+          latency: 80,
+          responseTime: 120,
+          speed: 500,
+          upTime: 96,
+          lastChecked: 1700000000,
+        },
+      }),
+    });
+    expect(saveResp.status).toBe(201);
+    const savedData = (await saveResp.json()) as { ok: boolean; hit: { id: string } };
+    expect(savedData.ok).toBe(true);
+
+    const listResp = await exports.default.fetch("https://example.com/api/hits");
+    const listData = (await listResp.json()) as { count: number; hits: Array<{ id: string; durationMs: number }> };
+    expect(listData.count).toBeGreaterThanOrEqual(1);
+    expect(listData.hits[0].id).toBe(savedData.hit.id);
+
+    // Pin the hit proxy to test-portal
+    const pinResp = await exports.default.fetch("https://example.com/api/hits/pin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ portalId: "test-portal", hitId: savedData.hit.id }),
+    });
+    expect(pinResp.status).toBe(200);
+    const pinJson = (await pinResp.json()) as { ok: boolean; pinnedProxy: string };
+    expect(pinJson.pinnedProxy).toContain("198.51.100.10:8080");
+
+    // Verify /api/portals reflects the pinned proxy
+    const portalsResp = await exports.default.fetch("https://example.com/api/portals");
+    const portalsData = (await portalsResp.json()) as { portals: Array<{ id: string; preferredProxy: string | null }> };
+    expect(portalsData.portals.find((p) => p.id === "test-portal")?.preferredProxy).toContain("198.51.100.10:8080");
+
+    // Unpin & delete
+    const unpinResp = await exports.default.fetch("https://example.com/api/hits/unpin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ portalId: "test-portal" }),
+    });
+    expect(unpinResp.status).toBe(200);
+
+    const delResp = await exports.default.fetch(
+      `https://example.com/api/hits?id=${encodeURIComponent(savedData.hit.id)}`,
+      { method: "DELETE" }
+    );
+    expect(delResp.status).toBe(200);
+    expect(((await delResp.json()) as { ok: boolean }).ok).toBe(true);
+  });
+
+  it("blocks disallowed target URLs on /api/proxies/test and /api/proxies/scan", async () => {
+    const testResp = await exports.default.fetch(
+      "https://example.com/api/proxies/test?ip=198.51.100.10&port=8080&target=http://127.0.0.1:8080/"
+    );
+    expect(testResp.status).toBe(400);
+
+    const scanResp = await exports.default.fetch("https://example.com/api/proxies/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "connectivity", targetUrl: "http://169.254.169.254/latest/meta-data" }),
+    });
+    expect(scanResp.status).toBe(400);
+  });
 });

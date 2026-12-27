@@ -11,6 +11,17 @@ import {
   verifyApiKey,
 } from "./config";
 import { renderDashboardHtml } from "./dashboard";
+import {
+  clearPinnedProxy,
+  clearSavedHits,
+  deleteSavedHit,
+  listPinnedProxies,
+  listSavedHits,
+  makeHitId,
+  saveHit,
+  saveHits,
+  setPinnedProxy,
+} from "./hits";
 import { createRequestLogger } from "./logger";
 import { generateM3U } from "./m3u";
 import { fetchThroughProxy, getProxyPool } from "./proxy";
@@ -22,9 +33,20 @@ import {
   getShortEpg,
   getVodList,
   invalidateSession,
+  probePortalViaProxy,
 } from "./stalker";
-import { CORS_HEADERS, proxyMediaStream, withCors } from "./stream";
-import type { AppEnv, PlaylistOptions, PortalConfig, ProxyProtocol, SeriesEpisode, VodItem } from "./types";
+import { CORS_HEADERS, isAllowedUpstreamUrl, proxyMediaStream, withCors } from "./stream";
+import type {
+  AppEnv,
+  PlaylistOptions,
+  PortalConfig,
+  ProxyNode,
+  ProxyProtocol,
+  ProxyScanResultItem,
+  SavedHit,
+  SeriesEpisode,
+  VodItem,
+} from "./types";
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: HeadersInit): Response {
   const headers = withCors({ "Content-Type": "application/json; charset=utf-8", ...extraHeaders });
@@ -246,6 +268,9 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       return jsonResponse({ error: "Valid ip and port query parameters are required" }, 400);
     }
     const testTarget = url.searchParams.get("target") || "http://httpbin.org/ip";
+    if (!isAllowedUpstreamUrl(testTarget)) {
+      return jsonResponse({ error: "Target URL is disallowed" }, 400);
+    }
     const start = Date.now();
     try {
       const resp = await fetchThroughProxy(
@@ -284,6 +309,245 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  // Batched proxy scanner: tries proxies in the Geonode pool (up to 6 concurrent per call to stay within Workers limits)
+  // and automatically saves every discovered hit (and optionally pins the fastest hit proxy to the portal) in STALKER_KV.
+  if (path === "/api/proxies/scan" && (request.method === "POST" || request.method === "GET")) {
+    const body =
+      request.method === "POST"
+        ? ((await request.json().catch(() => ({}))) as Record<string, unknown>)
+        : {};
+
+    const offset = Math.max(0, Number.parseInt(String(body.offset ?? url.searchParams.get("offset") ?? "0"), 10) || 0);
+    const batchSize = Math.min(6, Math.max(1, Number.parseInt(String(body.batchSize ?? url.searchParams.get("batch_size") ?? "5"), 10) || 5));
+    const timeoutMs = Math.min(10000, Math.max(2000, Number.parseInt(String(body.timeoutMs ?? url.searchParams.get("timeout_ms") ?? "5500"), 10) || 5500));
+    const saveHitsEnabled = body.saveHits !== undefined ? Boolean(body.saveHits) : parseBool(url.searchParams.get("save"), true);
+    const pinFastest = body.pinFastest !== undefined ? Boolean(body.pinFastest) : parseBool(url.searchParams.get("pin"), true);
+    const refreshPool = body.refresh !== undefined ? Boolean(body.refresh) : parseBool(url.searchParams.get("refresh"), false);
+
+    // Optional protocol/country/minUptime overrides
+    const proxyOpts = resolveProxyOptions(env, url, null);
+    if (typeof body.protocol === "string" && body.protocol.trim()) {
+      const p = body.protocol.trim().toLowerCase();
+      if (p === "http" || p === "https" || p === "socks5" || p === "socks4") {
+        proxyOpts.protocol = p;
+      }
+    }
+    if (typeof body.country === "string") {
+      proxyOpts.country = body.country.trim().toUpperCase();
+    }
+    if (body.minUptime !== undefined) {
+      proxyOpts.minUptime = Math.max(0, Number(body.minUptime) || 0);
+    }
+
+    // Resolve portal if scanning in portal mode
+    const scanUrl = new URL(url.toString());
+    if (typeof body.portalId === "string" && body.portalId.trim()) {
+      scanUrl.searchParams.set("portal", body.portalId.trim());
+    }
+    if (typeof body.host === "string" && body.host.trim() && typeof body.mac === "string" && body.mac.trim()) {
+      scanUrl.searchParams.set("host", body.host.trim());
+      scanUrl.searchParams.set("mac", body.mac.trim());
+      if (typeof body.serial === "string") scanUrl.searchParams.set("serial", body.serial.trim());
+    }
+
+    const requestedMode = String(body.mode ?? url.searchParams.get("mode") ?? "auto").toLowerCase();
+    const resolvedForScan = await resolvePortalConfig(env, scanUrl);
+    const portal = requestedMode === "connectivity" ? null : resolvedForScan.portal;
+    const scanMode: "portal" | "connectivity" = portal ? "portal" : "connectivity";
+    const targetUrl = String(body.targetUrl ?? url.searchParams.get("target") ?? "http://httpbin.org/ip").trim();
+
+    if (scanMode === "connectivity" && !isAllowedUpstreamUrl(targetUrl)) {
+      return jsonResponse({ error: "Target URL is disallowed" }, 400);
+    }
+
+    const pool = await getProxyPool(env, ctx, proxyOpts, refreshPool, logger);
+    const total = pool.proxies.length;
+    const batch = pool.proxies.slice(offset, offset + batchSize);
+
+    const results: ProxyScanResultItem[] = await Promise.all(
+      batch.map(async (node): Promise<ProxyScanResultItem> => {
+        if (portal) {
+          return probePortalViaProxy(portal, node, timeoutMs);
+        }
+        const start = Date.now();
+        try {
+          const resp = await fetchThroughProxy(
+            targetUrl,
+            { method: "GET", headers: { "User-Agent": "Stalker-to-M3U-ProxyScan/2.0" } },
+            node,
+            timeoutMs
+          );
+          const snippet = (await resp.text()).slice(0, 160);
+          return {
+            proxy: node,
+            hit: resp.ok,
+            status: resp.status,
+            durationMs: Date.now() - start,
+            sample: snippet,
+            error: resp.ok ? undefined : `HTTP ${resp.status}`,
+          };
+        } catch (err) {
+          return {
+            proxy: node,
+            hit: false,
+            durationMs: Date.now() - start,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      })
+    );
+
+    const hitItems = results.filter((r) => r.hit);
+    const now = Date.now();
+    const portalKey = portal ? portal.id : "connectivity";
+    const portalSummary = portal ? toSafePortalSummary(portal, resolvedForScan.source || "default") : null;
+
+    let savedHitsCount = 0;
+    let pinnedProxyLabel: string | null = null;
+
+    if (saveHitsEnabled && hitItems.length > 0) {
+      const toSave: SavedHit[] = hitItems.map((r) => ({
+        id: makeHitId(portalKey, r.proxy.protocol, r.proxy.ip, r.proxy.port),
+        mode: scanMode,
+        portalId: portalKey,
+        portalName: portal ? portal.name : "Connectivity Check",
+        portalHost: portal ? portal.host : new URL(targetUrl).host,
+        portalProtocol: portal?.protocol,
+        macMasked: portalSummary?.macMasked,
+        targetUrl: scanMode === "connectivity" ? targetUrl : undefined,
+        proxy: r.proxy,
+        status: r.status ?? 200,
+        durationMs: r.durationMs,
+        tokenReceived: r.tokenReceived,
+        serverIp: r.serverIp,
+        expires: r.expires,
+        tariff: r.tariff,
+        maxOnline: r.maxOnline,
+        sample: r.sample,
+        verifiedAt: now,
+      }));
+      await saveHits(env, toSave);
+      savedHitsCount = toSave.length;
+      for (const r of hitItems) r.saved = true;
+
+      // Pin the fastest hit in this batch if the portal doesn't already have a faster pinned proxy
+      if (pinFastest && portal && portal.id !== "query") {
+        const fastest = [...hitItems].sort((a, b) => a.durationMs - b.durationMs)[0];
+        if (fastest) {
+          await setPinnedProxy(env, portal.id, fastest.proxy);
+          pinnedProxyLabel = `${fastest.proxy.protocol}://${fastest.proxy.ip}:${fastest.proxy.port} (${fastest.proxy.country})`;
+        }
+      }
+    }
+
+    const nextOffset = offset + batch.length;
+    const done = nextOffset >= total;
+    return jsonResponse({
+      mode: scanMode,
+      portal: portalSummary,
+      targetUrl: scanMode === "connectivity" ? targetUrl : undefined,
+      protocol: proxyOpts.protocol,
+      country: proxyOpts.country,
+      sourceUrl: pool.sourceUrl,
+      poolCached: pool.cached,
+      total,
+      offset,
+      batchSize: batch.length,
+      nextOffset,
+      done,
+      hitsFound: hitItems.length,
+      savedCount: savedHitsCount,
+      pinnedProxy: pinnedProxyLabel,
+      results,
+    });
+  }
+
+  // Saved proxy hits management
+  if (path === "/api/hits") {
+    if (request.method === "GET") {
+      const hits = await listSavedHits(env);
+      const pinned = await listPinnedProxies(env);
+      const portalFilter = url.searchParams.get("portal")?.trim().toLowerCase();
+      const filtered = portalFilter ? hits.filter((h) => h.portalId === portalFilter) : hits;
+      return jsonResponse({
+        count: filtered.length,
+        hits: filtered,
+        pinned,
+      });
+    }
+    if (request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as Partial<SavedHit> | null;
+      if (!body || !body.proxy?.ip || !body.proxy?.port) {
+        return jsonResponse({ error: "proxy.ip and proxy.port are required" }, 400);
+      }
+      const portalId = (body.portalId || "manual").trim().toLowerCase();
+      const hit: SavedHit = {
+        id: makeHitId(portalId, body.proxy.protocol || "http", body.proxy.ip, body.proxy.port),
+        mode: body.mode === "connectivity" ? "connectivity" : "portal",
+        portalId,
+        portalName: body.portalName || portalId,
+        portalHost: body.portalHost || "",
+        portalProtocol: body.portalProtocol,
+        macMasked: body.macMasked,
+        targetUrl: body.targetUrl,
+        proxy: body.proxy,
+        status: Number(body.status) || 200,
+        durationMs: Number(body.durationMs) || 0,
+        tokenReceived: body.tokenReceived,
+        serverIp: body.serverIp,
+        expires: body.expires,
+        tariff: body.tariff,
+        maxOnline: body.maxOnline,
+        sample: body.sample,
+        verifiedAt: body.verifiedAt || Date.now(),
+      };
+      const all = await saveHit(env, hit);
+      return jsonResponse({ ok: true, hit, count: all.length }, 201);
+    }
+    if (request.method === "DELETE") {
+      if (parseBool(url.searchParams.get("all"), false)) {
+        const cleared = await clearSavedHits(env);
+        return jsonResponse({ ok: true, deleted: cleared });
+      }
+      const id = url.searchParams.get("id")?.trim();
+      if (!id) return jsonResponse({ error: "Missing ?id= or ?all=1" }, 400);
+      const removed = await deleteSavedHit(env, id);
+      return jsonResponse({ ok: removed, id });
+    }
+    return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+
+  if (path === "/api/hits/pin" && request.method === "POST") {
+    const body = (await request.json().catch(() => null)) as { portalId?: string; proxy?: ProxyNode; hitId?: string } | null;
+    if (!body?.portalId) {
+      return jsonResponse({ error: "portalId is required" }, 400);
+    }
+    let proxy: ProxyNode | undefined = body.proxy;
+    if (!proxy && body.hitId) {
+      const hits = await listSavedHits(env);
+      proxy = hits.find((h) => h.id === body.hitId)?.proxy;
+    }
+    if (!proxy?.ip || !proxy?.port) {
+      return jsonResponse({ error: "Valid proxy or hitId is required" }, 400);
+    }
+    await setPinnedProxy(env, body.portalId.trim().toLowerCase(), proxy);
+    return jsonResponse({
+      ok: true,
+      portalId: body.portalId.trim().toLowerCase(),
+      pinnedProxy: `${proxy.protocol}://${proxy.ip}:${proxy.port} (${proxy.country})`,
+    });
+  }
+
+  if (path === "/api/hits/unpin" && request.method === "POST") {
+    const body = (await request.json().catch(() => null)) as { portalId?: string } | null;
+    const portalId = body?.portalId?.trim().toLowerCase() || url.searchParams.get("portal")?.trim().toLowerCase();
+    if (!portalId) {
+      return jsonResponse({ error: "portalId is required" }, 400);
+    }
+    const removed = await clearPinnedProxy(env, portalId);
+    return jsonResponse({ ok: removed, portalId });
   }
 
   // HLS segment / sub-playlist proxy endpoint

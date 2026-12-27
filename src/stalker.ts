@@ -2,7 +2,7 @@ import { cacheDelete, portalCachePrefix, withJsonCache } from "./cache";
 import { parseIntEnv } from "./config";
 import { generateHardwareVersions } from "./crypto";
 import type { RequestLogger } from "./logger";
-import { proxyFetch } from "./proxy";
+import { fetchThroughProxy, proxyFetch } from "./proxy";
 import type {
   AppEnv,
   Channel,
@@ -10,6 +10,8 @@ import type {
   Genre,
   PortalConfig,
   ProxyFetchOptions,
+  ProxyNode,
+  ProxyScanResultItem,
   SeriesEpisode,
   StalkerAccountInfo,
   StalkerProfile,
@@ -88,6 +90,126 @@ async function stalkerGetJson<T>(
     return { data: JSON.parse(text) as StalkerJsonResponse<T>, usedProxy: res.usedProxy };
   } catch {
     throw new Error(`Stalker API returned non-JSON body: ${text.slice(0, 120)}`);
+  }
+}
+
+/**
+ * Tests a Stalker portal handshake (and best-effort profile/account_info) strictly through
+ * the specified proxy node with no direct fallback.
+ */
+export async function probePortalViaProxy(
+  portal: PortalConfig,
+  proxy: ProxyNode,
+  timeoutMs = 5500
+): Promise<ProxyScanResultItem> {
+  const start = Date.now();
+  const base = `${basePortalUrl(portal)}/server/load.php`;
+  const headers = buildStalkerHeaders(portal, "");
+
+  try {
+    const hsResp = await fetchThroughProxy(
+      `${base}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`,
+      { method: "GET", headers },
+      proxy,
+      timeoutMs
+    );
+    const status = hsResp.status;
+    if (!hsResp.ok) {
+      return {
+        proxy,
+        hit: false,
+        status,
+        durationMs: Date.now() - start,
+        error: `Portal HTTP ${status}`,
+      };
+    }
+
+    const hsText = await hsResp.text();
+    let hsJson: StalkerJsonResponse<{ token?: string }>;
+    try {
+      hsJson = JSON.parse(hsText) as StalkerJsonResponse<{ token?: string }>;
+    } catch {
+      return {
+        proxy,
+        hit: false,
+        status,
+        durationMs: Date.now() - start,
+        error: "Non-JSON response (blocked or captive page)",
+      };
+    }
+
+    const token = hsJson.js?.token || "";
+    if (!token) {
+      return {
+        proxy,
+        hit: false,
+        status,
+        durationMs: Date.now() - start,
+        error: "No handshake token returned",
+      };
+    }
+
+    const result: ProxyScanResultItem = {
+      proxy,
+      hit: true,
+      status,
+      durationMs: Date.now() - start,
+      tokenReceived: true,
+    };
+
+    // Best-effort profile & account_info enrichment using the same proxy
+    try {
+      const { hwVersion, hwVersion2 } = await generateHardwareVersions(portal.mac, portal.serial);
+      const metrics = encodeURIComponent(
+        JSON.stringify({ mac: portal.mac, model: "", type: "STB", uid: "", device: "", random: "" })
+      );
+      const profQuery =
+        `type=stb&action=get_profile` +
+        `&hd=1&ver=ImageDescription:%200.2.18-r14-pub-250;%20PORTAL%20version:%205.5.0;%20API%20Version:%20328;` +
+        `&num_banks=2&sn=${encodeURIComponent(portal.serial)}` +
+        `&stb_type=${encodeURIComponent(portal.stbType)}&client_type=STB&image_version=218&video_out=hdmi` +
+        `&device_id=${encodeURIComponent(portal.deviceId)}&device_id2=${encodeURIComponent(portal.deviceId2)}` +
+        `&signature=&auth_second_step=1&hw_version=${encodeURIComponent(hwVersion)}` +
+        `&not_valid_token=0&metrics=${metrics}` +
+        `&hw_version_2=${encodeURIComponent(hwVersion2)}&api_signature=${encodeURIComponent(portal.apiSignature)}` +
+        `&prehash=&JsHttpRequest=1-xml`;
+
+      const authHeaders = buildStalkerHeaders(portal, token);
+      const profResp = await fetchThroughProxy(`${base}?${profQuery}`, { method: "GET", headers: authHeaders }, proxy, Math.min(timeoutMs, 4000));
+      if (profResp.ok) {
+        const profJson = JSON.parse(await profResp.text()) as StalkerJsonResponse<StalkerProfile>;
+        const prof = profJson.js && !Array.isArray(profJson.js) ? profJson.js : {};
+        if (prof.ip) result.serverIp = String(prof.ip);
+        if (prof.storages && typeof prof.storages === "object") {
+          const first = Object.values(prof.storages)[0];
+          if (first && first.max_online !== undefined) result.maxOnline = first.max_online;
+        }
+      }
+
+      const accResp = await fetchThroughProxy(
+        `${base}?type=account_info&action=get_main_info&JsHttpRequest=1-xml`,
+        { method: "GET", headers: authHeaders },
+        proxy,
+        Math.min(timeoutMs, 4000)
+      );
+      if (accResp.ok) {
+        const accJson = JSON.parse(await accResp.text()) as StalkerJsonResponse<StalkerAccountInfo>;
+        const acc = accJson.js && !Array.isArray(accJson.js) ? accJson.js : {};
+        if (acc.end_date) result.expires = String(acc.end_date);
+        if (acc.tariff_plan) result.tariff = String(acc.tariff_plan);
+      }
+    } catch {
+      // Handshake already succeeded; keep the hit even if enrichment timed out.
+    }
+
+    return result;
+  } catch (err) {
+    return {
+      proxy,
+      hit: false,
+      durationMs: Date.now() - start,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 

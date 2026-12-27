@@ -1,5 +1,6 @@
 import { cacheGetJson, cachePutJson } from "./cache";
 import { sha256Hex, timingSafeEqualStrings } from "./crypto";
+import { listPinnedProxies } from "./hits";
 import type {
   AppEnv,
   PortalConfig,
@@ -96,6 +97,7 @@ function normalizePortalEntry(
     useProxy: typeof raw.useProxy === "boolean" ? raw.useProxy : undefined,
     proxyCountry: raw.proxyCountry?.trim().toUpperCase() || undefined,
     proxyProtocol: isValidProtocol(raw.proxyProtocol) ? raw.proxyProtocol : undefined,
+    preferredProxy: raw.preferredProxy && raw.preferredProxy.ip && raw.preferredProxy.port ? raw.preferredProxy : undefined,
   };
 }
 
@@ -155,6 +157,18 @@ export async function loadAllPortals(env: AppEnv): Promise<Array<{ portal: Porta
     });
   }
 
+  // 4. Overlay pinned working proxies saved by the proxy scanner
+  const pinnedMap = await listPinnedProxies(env);
+  for (const entry of entries) {
+    const pinned = pinnedMap[entry.portal.id];
+    if (pinned && pinned.ip && pinned.port) {
+      entry.portal.preferredProxy = pinned;
+      if (entry.portal.useProxy === undefined) {
+        entry.portal.useProxy = true;
+      }
+    }
+  }
+
   return entries;
 }
 
@@ -183,6 +197,7 @@ export function toSafePortalSummary(
   portal: PortalConfig,
   source: SafePortalSummary["source"]
 ): SafePortalSummary {
+  const pp = portal.preferredProxy;
   return {
     id: portal.id,
     name: portal.name,
@@ -191,6 +206,8 @@ export function toSafePortalSummary(
     macMasked: maskMac(portal.mac),
     stbType: portal.stbType,
     source,
+    useProxy: portal.useProxy,
+    preferredProxy: pp ? `${pp.protocol}://${pp.ip}:${pp.port} (${pp.country})` : null,
   };
 }
 
@@ -277,7 +294,7 @@ export function resolveProxyOptions(
       ? parseBool(qProxy, false)
       : typeof portal?.useProxy === "boolean"
         ? portal.useProxy
-        : parseBool(env.PROXY_ENABLED, false);
+        : Boolean(portal?.preferredProxy) || parseBool(env.PROXY_ENABLED, false);
 
   const qProto = url.searchParams.get("proxy_protocol")?.trim().toLowerCase();
   const envProto = (env.PROXY_PROTOCOL || "http").trim().toLowerCase();
@@ -304,6 +321,7 @@ export function resolveProxyOptions(
     timeoutMs: parseIntEnv(env.PROXY_TIMEOUT_MS, 7000, 1500),
     cacheTtl: parseIntEnv(env.PROXY_CACHE_TTL, 300, 60),
     fallbackDirect: parseBool(env.PROXY_FALLBACK_DIRECT, true),
+    preferredProxy: portal?.preferredProxy ?? null,
   };
 }
 

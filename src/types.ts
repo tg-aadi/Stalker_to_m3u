@@ -16,6 +16,8 @@ export interface PortalConfig {
   useProxy?: boolean;
   proxyCountry?: string;
   proxyProtocol?: ProxyProtocol;
+  /** Pinned working proxy discovered by proxy scanner */
+  preferredProxy?: ProxyNode;
 }
 
 export interface SafePortalSummary {
@@ -26,6 +28,8 @@ export interface SafePortalSummary {
   macMasked: string;
   stbType: string;
   source: "default" | "env" | "kv" | "query";
+  useProxy?: boolean;
+  preferredProxy?: string | null;
 }
 
 export interface StalkerProfile {
@@ -156,12 +160,49 @@ export interface ProxyFetchOptions {
   timeoutMs: number;
   cacheTtl: number;
   fallbackDirect: boolean;
+  preferredProxy?: ProxyNode | null;
 }
 
 export interface ProxyFetchResult {
   response: Response;
   usedProxy: string | null;
   attempts: Array<{ target: string; ok: boolean; status?: number; error?: string; durationMs: number }>;
+}
+
+export interface SavedHit {
+  id: string;
+  mode: "portal" | "connectivity";
+  portalId: string;
+  portalName: string;
+  portalHost: string;
+  portalProtocol?: "http" | "https";
+  macMasked?: string;
+  targetUrl?: string;
+  proxy: ProxyNode;
+  status: number;
+  durationMs: number;
+  tokenReceived?: boolean;
+  serverIp?: string;
+  expires?: string;
+  tariff?: string;
+  maxOnline?: string | number;
+  sample?: string;
+  verifiedAt: number;
+}
+
+export interface ProxyScanResultItem {
+  proxy: ProxyNode;
+  hit: boolean;
+  status?: number;
+  durationMs: number;
+  error?: string;
+  saved?: boolean;
+  tokenReceived?: boolean;
+  serverIp?: string;
+  expires?: string;
+  tariff?: string;
+  maxOnline?: string | number;
+  sample?: string;
 }
 
 export interface PlaylistOptions {

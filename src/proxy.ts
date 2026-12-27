@@ -557,13 +557,25 @@ export async function proxyFetch(
     attempts.push({ target: "geonode-api", ok: false, error: message, durationMs: 0 });
   }
 
-  // Pick a random starting offset within the top 15 healthy proxies to spread load
-  const topSlice = proxies.slice(0, Math.min(proxies.length, 15));
+  // Prioritize portal's pinned hit proxy first, then spread load across the top 15 Geonode proxies
   const candidates: ProxyNode[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (node: ProxyNode) => {
+    const key = `${node.protocol}://${node.ip}:${node.port}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(node);
+  };
+
+  if (options.preferredProxy) {
+    addCandidate(options.preferredProxy);
+  }
+
+  const topSlice = proxies.slice(0, Math.min(proxies.length, 15));
   if (topSlice.length > 0) {
     const startIdx = Math.floor(Math.random() * topSlice.length);
-    for (let i = 0; i < Math.min(options.maxAttempts, topSlice.length); i++) {
-      candidates.push(topSlice[(startIdx + i) % topSlice.length]);
+    for (let i = 0; i < topSlice.length && candidates.length < Math.max(options.maxAttempts, options.preferredProxy ? 2 : 1); i++) {
+      addCandidate(topSlice[(startIdx + i) % topSlice.length]);
     }
   }
 

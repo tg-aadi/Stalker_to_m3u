@@ -682,6 +682,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         <button class="tab" data-tab="vod">🎬 VOD Movies</button>
         <button class="tab" data-tab="series">📺 Series</button>
         <button class="tab" data-tab="proxies">🛰 Geonode Proxies</button>
+        <button class="tab" data-tab="hits" id="hitsTabBtn">🎯 Saved Hits</button>
       </div>
 
       <!-- Live Tab -->
@@ -739,12 +740,27 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             <option value="IN">IN</option>
             <option value="SG">SG</option>
           </select>
-          <button id="proxyRefreshBtn" class="btn-primary btn-sm">Refresh Pool</button>
+          <select id="proxyScanMode" title="Scan target mode">
+            <option value="auto">Auto (Active Portal)</option>
+            <option value="connectivity">Connectivity Check</option>
+          </select>
+          <button id="proxyRefreshBtn" class="btn-sm">Refresh Pool</button>
+          <button id="proxyScanAllBtn" class="btn-primary btn-sm">🚀 Scan All Proxies</button>
+          <button id="proxyStopScanBtn" class="btn-danger btn-sm hidden">Stop Scan</button>
           <span class="pill" id="proxyMetaPill">Source: Geonode API</span>
+        </div>
+        <div id="scanProgressWrap" class="hidden" style="margin-bottom:14px;padding:12px 14px;border-radius:12px;background:rgba(3,7,18,0.82);border:1px solid var(--border-strong);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-family:var(--mono);font-size:0.78rem;margin-bottom:8px;">
+            <span id="scanProgressLabel">Preparing scan...</span>
+            <span id="scanHitsLabel" class="badge green">0 hits saved</span>
+          </div>
+          <div style="height:8px;width:100%;border-radius:999px;background:rgba(148,163,184,0.18);overflow:hidden;">
+            <div id="scanProgressBar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--emerald));transition:width 0.25s;"></div>
+          </div>
         </div>
         <p style="font-size:0.78rem;color:var(--muted);margin-bottom:12px;">
           Pulls live public proxies from <code>proxylist.geonode.com/api/proxy-list</code> and caches them in Workers KV.
-          Outbound tunneling uses <code>cloudflare:sockets</code>; public proxies vary in reliability and Cloudflare blocks private/Cloudflare IP ranges.
+          <strong>Scan All Proxies</strong> tests every proxy in parallel batches and automatically saves every working hit (and pins the fastest one to the active portal) in <code>STALKER_KV</code>.
         </p>
         <div class="table-wrap">
           <table>
@@ -756,11 +772,38 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
                 <th>Anonymity</th>
                 <th>Uptime</th>
                 <th>Latency</th>
-                <th>Action</th>
+                <th>Status / Action</th>
               </tr>
             </thead>
             <tbody id="proxyTableBody">
-              <tr><td colspan="7" class="empty">Click "Refresh Pool" to load Geonode proxies.</td></tr>
+              <tr><td colspan="7" class="empty">Click "Refresh Pool" or "Scan All Proxies" to start.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Saved Hits Tab -->
+      <div id="tab-hits" class="hidden">
+        <div class="toolbar">
+          <button id="hitsRefreshBtn" class="btn-primary btn-sm">Refresh Hits</button>
+          <button id="hitsExportBtn" class="btn-sm">Export JSON</button>
+          <button id="hitsClearBtn" class="btn-danger btn-sm">Clear All</button>
+          <span class="pill" id="hitsMetaPill">0 saved hits</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Mode / Portal</th>
+                <th>Working Proxy</th>
+                <th>Latency</th>
+                <th>Portal Info</th>
+                <th>Verified</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="hitsTableBody">
+              <tr><td colspan="6" class="empty">No saved hits yet. Run "Scan All Proxies" to find &amp; save hits.</td></tr>
             </tbody>
           </table>
         </div>
@@ -791,6 +834,10 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       vodPage: 1,
       seriesPage: 1,
       portals: [],
+      hits: [],
+      pinned: {},
+      scanning: false,
+      stopScan: false,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -916,7 +963,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         $("statExpires").textContent = status.accountInfo?.end_date || "Unknown";
         const maxConn = status.maxOnline ?? "Unknown";
         $("statTariff").textContent = (status.accountInfo?.tariff_plan || "Standard") + " / " + maxConn;
-        $("statCacheProxy").textContent = (chData.cached ? "KV HIT" : "MISS") + " • " + (status.usedProxy ? "PROXY" : "DIRECT");
+        $("statCacheProxy").textContent = (chData.cached ? "KV HIT" : "MISS") + " • " + (status.portal?.preferredProxy ? ("PIN " + status.portal.preferredProxy.split(" ")[0]) : status.usedProxy ? "PROXY" : "DIRECT");
 
         state.channels = chData.channels || [];
         state.genres = chData.genres || [];
@@ -1206,6 +1253,171 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       });
     }
 
+    async function loadSavedHits() {
+      const tbody = $("hitsTableBody");
+      try {
+        const data = await apiFetch("/api/hits");
+        state.hits = data.hits || [];
+        state.pinned = data.pinned || {};
+        $("hitsMetaPill").textContent = state.hits.length + " saved hit" + (state.hits.length === 1 ? "" : "s");
+        $("hitsTabBtn").textContent = "🎯 Saved Hits (" + state.hits.length + ")";
+
+        if (state.hits.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" class="empty">No saved hits yet. Run "Scan All Proxies" to find &amp; save hits.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = "";
+        state.hits.forEach((h) => {
+          const p = h.proxy || {};
+          const proxyLabel = (p.protocol || "http") + "://" + p.ip + ":" + p.port;
+          const pinnedObj = state.pinned[h.portalId];
+          const isPinned = pinnedObj && pinnedObj.ip === p.ip && Number(pinnedObj.port) === Number(p.port);
+          const infoParts = [];
+          if (h.tokenReceived) infoParts.push('<span class="badge green">TOKEN</span>');
+          if (h.expires) infoParts.push("Exp: " + escapeHtml(h.expires));
+          if (h.tariff) infoParts.push(escapeHtml(h.tariff));
+          if (h.serverIp) infoParts.push("IP: " + escapeHtml(h.serverIp));
+          if (h.mode === "connectivity") infoParts.push("HTTP " + escapeHtml(h.status));
+          const when = h.verifiedAt ? new Date(h.verifiedAt).toLocaleString() : "—";
+
+          const tr = document.createElement("tr");
+          tr.innerHTML =
+            "<td><div><strong>" + escapeHtml(h.portalName || h.portalId) + "</strong></div>" +
+              '<div style="font-size:0.72rem;color:var(--muted);">' + escapeHtml(h.portalHost || h.targetUrl || "") +
+              (h.macMasked ? " · " + escapeHtml(h.macMasked) : "") + "</div></td>" +
+            '<td><span class="badge">' + escapeHtml((p.protocol || "http").toUpperCase()) + "</span> " +
+              escapeHtml(proxyLabel) + " · " + escapeHtml(p.country || "??") +
+              (isPinned ? ' <span class="badge green">PINNED</span>' : "") + "</td>" +
+            "<td>" + escapeHtml(h.durationMs + " ms") + "</td>" +
+            '<td style="font-size:0.74rem;">' + (infoParts.join(" · ") || "—") + "</td>" +
+            '<td style="font-size:0.72rem;color:var(--muted);">' + escapeHtml(when) + "</td>" +
+            '<td style="white-space:nowrap;">' +
+              (h.mode === "portal" && h.portalId !== "query"
+                ? (isPinned
+                  ? '<button class="btn-sm" data-unpin-portal="' + escapeHtml(h.portalId) + '">Unpin</button> '
+                  : '<button class="btn-sm btn-primary" data-pin-hit="' + escapeHtml(h.id) + '" data-pin-portal="' + escapeHtml(h.portalId) + '">Pin</button> ')
+                : "") +
+              '<button class="btn-sm btn-danger" data-del-hit="' + escapeHtml(h.id) + '">Delete</button>' +
+            "</td>";
+          tbody.appendChild(tr);
+        });
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty">' + escapeHtml(err.message) + "</td></tr>";
+      }
+    }
+
+    async function runProxyScanAll() {
+      if (state.scanning) return;
+      state.scanning = true;
+      state.stopScan = false;
+      const scanBtn = $("proxyScanAllBtn");
+      const stopBtn = $("proxyStopScanBtn");
+      const wrap = $("scanProgressWrap");
+      const bar = $("scanProgressBar");
+      const label = $("scanProgressLabel");
+      const hitsLabel = $("scanHitsLabel");
+      const tbody = $("proxyTableBody");
+
+      scanBtn.disabled = true;
+      stopBtn.classList.remove("hidden");
+      wrap.classList.remove("hidden");
+      bar.style.width = "0%";
+      hitsLabel.textContent = "0 hits saved";
+      label.textContent = "Loading Geonode proxy pool...";
+      tbody.innerHTML = "";
+
+      const protocol = $("proxyProtoFilter").value;
+      const country = $("proxyCountryFilter").value;
+      const mode = $("proxyScanMode").value;
+      let offset = 0;
+      let total = 0;
+      let totalHits = 0;
+      let bestHit = null;
+      let activePortalId = state.portalId || "";
+
+      try {
+        while (!state.stopScan) {
+          const res = await apiFetch("/api/proxies/scan", {}, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              protocol,
+              country,
+              mode,
+              portalId: state.portalId || undefined,
+              offset,
+              batchSize: 5,
+              saveHits: true,
+              pinFastest: false,
+            }),
+          });
+          total = res.total || 0;
+          if (res.portal?.id) activePortalId = res.portal.id;
+          const items = res.results || [];
+          items.forEach((item) => {
+            const p = item.proxy;
+            if (item.hit) {
+              totalHits += 1;
+              if (!bestHit || item.durationMs < bestHit.durationMs) {
+                bestHit = item;
+              }
+            }
+            const tr = document.createElement("tr");
+            tr.innerHTML =
+              "<td>" + escapeHtml(p.ip + ":" + p.port) + "</td>" +
+              '<td><span class="badge">' + escapeHtml(p.protocol.toUpperCase()) + "</span></td>" +
+              "<td>" + escapeHtml(p.country + (p.city ? " · " + p.city : "")) + "</td>" +
+              "<td>" + escapeHtml(p.anonymityLevel) + "</td>" +
+              '<td><span class="badge ' + (p.upTime >= 85 ? "green" : "amber") + '">' + escapeHtml(p.upTime + "%") + "</span></td>" +
+              "<td>" + escapeHtml(item.durationMs + " ms") + "</td>" +
+              "<td>" + (item.hit
+                ? '<span class="badge green">HIT • SAVED</span>' + (item.expires ? ' <span style="font-size:0.7rem;color:var(--muted);">Exp ' + escapeHtml(item.expires) + "</span>" : "")
+                : '<span class="badge" style="color:var(--rose);border-color:rgba(251,113,133,0.4);">FAIL</span> <span style="font-size:0.7rem;color:var(--muted);">' + escapeHtml((item.error || "").slice(0, 38)) + "</span>") +
+              "</td>";
+            if (item.hit) {
+              tbody.prepend(tr);
+            } else {
+              tbody.appendChild(tr);
+            }
+          });
+
+          offset = res.nextOffset ?? (offset + items.length);
+          const pct = total > 0 ? Math.min(100, Math.round((offset / total) * 100)) : 100;
+          bar.style.width = pct + "%";
+          hitsLabel.textContent = totalHits + " hit" + (totalHits === 1 ? "" : "s") + " saved";
+          label.textContent = "Scanned " + offset + " / " + total + " proxies (" + (res.mode === "portal" ? "Portal Handshake" : "Connectivity") + ")...";
+          $("proxyMetaPill").textContent = offset + "/" + total + " scanned • " + totalHits + " hits";
+
+          if (res.done || items.length === 0) break;
+        }
+
+        // Auto-pin the single fastest portal hit discovered across the whole scan
+        if (bestHit && mode !== "connectivity" && activePortalId && activePortalId !== "query") {
+          try {
+            const pinRes = await apiFetch("/api/hits/pin", {}, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ portalId: activePortalId, proxy: bestHit.proxy }),
+            });
+            toast("Scan done! " + totalHits + " hits saved · Pinned " + pinRes.pinnedProxy);
+          } catch {
+            toast("Scan done! " + totalHits + " hits saved.");
+          }
+        } else {
+          toast((state.stopScan ? "Scan stopped. " : "Scan complete! ") + totalHits + " hit" + (totalHits === 1 ? "" : "s") + " saved to KV.");
+        }
+        label.textContent = (state.stopScan ? "Stopped at " : "Complete! Scanned ") + offset + " / " + total + " proxies.";
+        await loadSavedHits();
+      } catch (err) {
+        label.textContent = "Scan error: " + err.message;
+        toast("Scan error: " + err.message);
+      } finally {
+        state.scanning = false;
+        scanBtn.disabled = false;
+        stopBtn.classList.add("hidden");
+      }
+    }
+
     // Wire events
     document.addEventListener("click", async (e) => {
       const copyBtn = e.target.closest("[data-copy]");
@@ -1222,6 +1434,50 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       const epBtn = e.target.closest("[data-episodes]");
       if (epBtn) {
         showEpisodes(epBtn.getAttribute("data-episodes"), epBtn.getAttribute("data-title"));
+        return;
+      }
+      const pinBtn = e.target.closest("[data-pin-hit]");
+      if (pinBtn) {
+        try {
+          const res = await apiFetch("/api/hits/pin", {}, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              hitId: pinBtn.getAttribute("data-pin-hit"),
+              portalId: pinBtn.getAttribute("data-pin-portal"),
+            }),
+          });
+          toast("Pinned " + res.pinnedProxy);
+          await loadSavedHits();
+        } catch (err) {
+          toast("Pin failed: " + err.message);
+        }
+        return;
+      }
+      const unpinBtn = e.target.closest("[data-unpin-portal]");
+      if (unpinBtn) {
+        try {
+          await apiFetch("/api/hits/unpin", {}, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ portalId: unpinBtn.getAttribute("data-unpin-portal") }),
+          });
+          toast("Unpinned proxy");
+          await loadSavedHits();
+        } catch (err) {
+          toast("Unpin failed: " + err.message);
+        }
+        return;
+      }
+      const delHitBtn = e.target.closest("[data-del-hit]");
+      if (delHitBtn) {
+        try {
+          await apiFetch("/api/hits", { id: delHitBtn.getAttribute("data-del-hit") }, { method: "DELETE" });
+          toast("Hit deleted");
+          await loadSavedHits();
+        } catch (err) {
+          toast("Delete failed: " + err.message);
+        }
         return;
       }
       const testBtn = e.target.closest("[data-test-proxy]");
@@ -1245,11 +1501,14 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         const tab = btn.getAttribute("data-tab");
-        ["live", "vod", "series", "proxies"].forEach((t) => {
+        ["live", "vod", "series", "proxies", "hits"].forEach((t) => {
           $("tab-" + t).classList.toggle("hidden", t !== tab);
         });
         if (tab === "proxies" && $("proxyTableBody").querySelectorAll("tr").length <= 1) {
           loadProxies(false);
+        }
+        if (tab === "hits") {
+          loadSavedHits();
         }
       });
     });
@@ -1288,7 +1547,10 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       state.apiKey = $("apiKeyInput").value.trim();
       localStorage.setItem("stalker_api_key", state.apiKey);
       updateBuilderUrl();
-      loadPortals().then(() => loadStatusAndChannels(false));
+      loadPortals().then(() => {
+        loadStatusAndChannels(false);
+        loadSavedHits();
+      });
     });
 
     $("liveSearch").addEventListener("input", renderLiveChannels);
@@ -1307,8 +1569,29 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
     $("seriesNextBtn").addEventListener("click", () => loadVod("series", state.seriesPage + 1));
 
     $("proxyRefreshBtn").addEventListener("click", () => loadProxies(true));
+    $("proxyScanAllBtn").addEventListener("click", runProxyScanAll);
+    $("proxyStopScanBtn").addEventListener("click", () => { state.stopScan = true; toast("Stopping after current batch..."); });
     $("proxyProtoFilter").addEventListener("change", () => loadProxies(false));
     $("proxyCountryFilter").addEventListener("change", () => loadProxies(false));
+
+    $("hitsRefreshBtn").addEventListener("click", loadSavedHits);
+    $("hitsClearBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/hits", { all: "1" }, { method: "DELETE" });
+        toast("Cleared " + (res.deleted ?? 0) + " saved hits");
+        await loadSavedHits();
+      } catch (err) {
+        toast("Clear failed: " + err.message);
+      }
+    });
+    $("hitsExportBtn").addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), hits: state.hits, pinned: state.pinned }, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "stalker-proxy-hits.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    });
 
     // Apply defaults from Worker env
     $("bStreamMode").value = BOOTSTRAP.defaultStreamMode || "redirect";
@@ -1319,7 +1602,10 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
     if (state.apiKey) $("apiKeyInput").value = state.apiKey;
 
     updateBuilderUrl();
-    loadPortals().then(() => loadStatusAndChannels(false));
+    loadPortals().then(() => {
+      loadStatusAndChannels(false);
+      loadSavedHits();
+    });
   </script>
 </body>
 </html>`;

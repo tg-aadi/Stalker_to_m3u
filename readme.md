@@ -132,6 +132,10 @@ test/
 | `GET/POST/DELETE /api/portals` | Manage multi-portal profiles in KV |
 | `GET /api/proxies` | Inspect/refresh cached Geonode proxy pool |
 | `GET /api/proxies/test` | Test a specific proxy (`?ip=...&port=...&protocol=http`) |
+| `POST /api/proxies/scan` | Batched proxy scanner (up to 6 concurrent); auto-saves hits & optionally pins fastest proxy to portal |
+| `GET/POST/DELETE /api/hits` | List, save, delete, or clear saved proxy hits in `STALKER_KV` |
+| `POST /api/hits/pin` | Pin a saved hit's proxy onto a portal ID (`preferredProxy`) |
+| `POST /api/hits/unpin` | Remove a pinned proxy from a portal ID |
 | `POST /api/cache/purge` | Purge cached entries for current portal (or `?all=1`) |
 
 ---
