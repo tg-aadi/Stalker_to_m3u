@@ -141,11 +141,21 @@ async function stalkerGetJson<T>(
       }
     : { headers: baseHeaders };
 
-  const res = await proxyFetch(env, ctx, url, init, proxyOpts, logger);
+  let res = await proxyFetch(env, ctx, url, init, proxyOpts, logger);
   if (!res.response.ok) {
     throw new Error(`Stalker API HTTP ${res.response.status} ${res.response.statusText}`);
   }
-  const text = await res.response.text();
+  let text = await res.response.text();
+  if (!text.trim()) {
+    // Transient empty 200 responses occur intermittently on some XUI/Stalker portals (e.g. livebox.pro)
+    logger?.warn("stalker_empty_body_retrying", { apiPath, status: res.response.status });
+    await new Promise((r) => setTimeout(r, 150));
+    res = await proxyFetch(env, ctx, url, init, proxyOpts, logger);
+    if (!res.response.ok) {
+      throw new Error(`Stalker API HTTP ${res.response.status} ${res.response.statusText}`);
+    }
+    text = await res.response.text();
+  }
   try {
     return {
       data: JSON.parse(text) as StalkerJsonResponse<T>,
@@ -485,6 +495,16 @@ export async function createFreshSession(
   };
 }
 
+function sessionCacheScope(proxyOpts: ProxyFetchOptions): string {
+  const mode = proxyOpts.mode || "direct_first";
+  if (mode === "direct_only") return "direct";
+  if (mode === "proxy_only") {
+    const p = proxyOpts.customProxy || proxyOpts.preferredProxy;
+    return p ? `pin:${p.protocol}:${p.ip}:${p.port}` : "proxy_only:in";
+  }
+  return "auto";
+}
+
 export async function getSession(
   env: AppEnv,
   ctx: ExecutionContext | null,
@@ -499,7 +519,8 @@ export async function getSession(
     if (cachedPath) portal.apiPath = cachedPath;
   }
   const ttl = parseIntEnv(env.TOKEN_CACHE_TTL, 1800, 60);
-  const key = `${portalCachePrefix(portalKey)}session`;
+  const scope = sessionCacheScope(proxyOpts);
+  const key = `${portalCachePrefix(portalKey)}session:${scope}`;
   const result = await withJsonCache<StalkerSession>(
     env,
     ctx,
@@ -507,13 +528,23 @@ export async function getSession(
     ttl,
     forceRefresh,
     () => createFreshSession(env, ctx, portal, proxyOpts, logger),
-    (s) => Boolean(s.token)
+    (s) => {
+      if (!s.token) return false;
+      // Reject legacy sessions obtained through non-Indian proxies when proxy_only is active
+      if (proxyOpts.mode === "proxy_only" && s.usedProxy && !/\(IN\)|\(CUSTOM\)/i.test(s.usedProxy)) {
+        return false;
+      }
+      return true;
+    }
   );
   return { ...result.value, cached: result.hit };
 }
 
 export async function invalidateSession(env: AppEnv, portalKey: string): Promise<void> {
   await cacheDelete(env, `${portalCachePrefix(portalKey)}session`);
+  await cacheDelete(env, `${portalCachePrefix(portalKey)}session:direct`);
+  await cacheDelete(env, `${portalCachePrefix(portalKey)}session:auto`);
+  await cacheDelete(env, `${portalCachePrefix(portalKey)}session:proxy_only:in`);
 }
 
 export async function getGenres(
@@ -913,7 +944,43 @@ export async function getVodList(
   const category = opts.category || "*";
   const search = (opts.search || "").trim();
   const ttl = parseIntEnv(env.VOD_CACHE_TTL, 1800, 60);
-  const cacheKey = `${portalCachePrefix(portalKey)}${opts.type}:list:${category}:p${page}:${search.toLowerCase()}`;
+  const cacheKey = `${portalCachePrefix(portalKey)}${opts.type}:v2:list:${category}:p${page}:${search.toLowerCase()}`;
+
+  const mapRawItem = (
+    item: Record<string, unknown>,
+    idx: number,
+    catMap: Map<string, string>,
+    forceSeries: boolean
+  ): VodItem => {
+    const catId = String(item.category_id || "");
+    const name = String(item.name || item.o_name || "Untitled");
+    const groupTitle = catMap.get(catId) || (forceSeries ? "Series" : "VOD");
+    return {
+      id: String(item.id ?? idx + 1),
+      name,
+      cmd: String(item.cmd || ""),
+      categoryId: catId,
+      groupTitle,
+      logo: normalizeLogoUrl(
+        portal,
+        item.screenshot_uri ? String(item.screenshot_uri) : item.logo ? String(item.logo) : "",
+        "vod"
+      ),
+      year: item.year ? String(item.year) : undefined,
+      rating: item.rating_imdb ? String(item.rating_imdb) : item.rating_kinopoisk ? String(item.rating_kinopoisk) : undefined,
+      duration: item.time ? String(item.time) : undefined,
+      description: item.description ? String(item.description) : undefined,
+      genres: item.genres_str ? String(item.genres_str) : undefined,
+      director: item.director ? String(item.director) : undefined,
+      actors: item.actors ? String(item.actors) : undefined,
+      hd: item.hd === 1 || item.hd === "1" || /\b(HD|FHD|4K|UHD)\b/i.test(name),
+      isSeries:
+        forceSeries ||
+        item.is_series === 1 ||
+        item.is_series === "1" ||
+        /\b(tv\s*shows?|tv\s*serials?|web\s*series|\|\s*series)\b/i.test(groupTitle),
+    };
+  };
 
   const res = await withJsonCache<{ items: VodItem[]; categories: VodCategory[]; totalItems: number }>(
     env,
@@ -941,80 +1008,81 @@ export async function getVodList(
       }
 
       const rawItems = Array.isArray(listApi.data.js?.data) ? listApi.data.js!.data : [];
-      let items: VodItem[] = rawItems.map((item, idx) => {
-        const catId = String(item.category_id || "");
-        const name = String(item.name || item.o_name || "Untitled");
-        return {
-          id: String(item.id ?? idx + 1),
-          name,
-          cmd: String(item.cmd || ""),
-          categoryId: catId,
-          groupTitle: catMap.get(catId) || (opts.type === "series" ? "Series" : "VOD"),
-          logo: normalizeLogoUrl(
-            portal,
-            item.screenshot_uri ? String(item.screenshot_uri) : item.logo ? String(item.logo) : "",
-            "vod"
-          ),
-          year: item.year ? String(item.year) : undefined,
-          rating: item.rating_imdb ? String(item.rating_imdb) : item.rating_kinopoisk ? String(item.rating_kinopoisk) : undefined,
-          duration: item.time ? String(item.time) : undefined,
-          description: item.description ? String(item.description) : undefined,
-          genres: item.genres_str ? String(item.genres_str) : undefined,
-          director: item.director ? String(item.director) : undefined,
-          actors: item.actors ? String(item.actors) : undefined,
-          hd: item.hd === 1 || item.hd === "1" || /\b(HD|FHD|4K|UHD)\b/i.test(name),
-          isSeries: opts.type === "series" || item.is_series === 1 || item.is_series === "1",
-        };
-      });
-
+      let items: VodItem[] = rawItems.map((item, idx) => mapRawItem(item, idx, catMap, opts.type === "series"));
       let totalItems = Number(listApi.data.js?.total_items ?? items.length) || items.length;
       let effectiveCategories = categories;
 
-      // Many Stalker portals (e.g. Ditto, Fusion) store TV series inside type=vod with is_series=1
+      // For VOD Movies on default category=*, keep movies only (avoid mixing TV Series into /vod.m3u8)
+      if (opts.type === "vod" && category === "*" && !search && items.length > 0) {
+        const movieOnly = items.filter((it) => !it.isSeries);
+        if (movieOnly.length > 0) {
+          items = movieOnly;
+        } else {
+          // Portals like Fusion (gk) and Ditto return 100% TV Series on page 1 of sortby=added;
+          // jump to the first real movie category for this portal.
+          const movieCat = categories.find(
+            (c) =>
+              String(c.id) !== "*" &&
+              !/series|show|serial|episode|upcoming|trailer/i.test(String(c.title || ""))
+          );
+          if (movieCat) {
+            try {
+              const mcApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
+                env,
+                ctx,
+                portal,
+                `type=vod&action=get_ordered_list&category=${encodeURIComponent(String(movieCat.id))}&p=${page}&sortby=added&JsHttpRequest=1-xml`,
+                token,
+                proxyOpts,
+                logger
+              );
+              const mcRaw = Array.isArray(mcApi.data.js?.data) ? mcApi.data.js!.data : [];
+              const mcItems = mcRaw.map((item, idx) => mapRawItem(item, idx, catMap, false));
+              const mcMovies = mcItems.filter((it) => !it.isSeries);
+              if (mcMovies.length > 0) {
+                items = mcMovies;
+                totalItems = Number(mcApi.data.js?.total_items ?? mcMovies.length) || mcMovies.length;
+              } else if (mcItems.length > 0) {
+                items = mcItems;
+                totalItems = Number(mcApi.data.js?.total_items ?? mcItems.length) || mcItems.length;
+              }
+            } catch (err) {
+              logger?.warn("vod_movie_category_fallback_failed", { error: err instanceof Error ? err.message : String(err) });
+            }
+          }
+        }
+      }
+
+      // Many Stalker portals (e.g. Ditto, Fusion, Jiobe) store TV series inside type=vod with is_series=1
       if (opts.type === "series" && items.length === 0) {
         try {
-          const [vodCats, vodApi] = await Promise.all([
-            getVodCategories(env, ctx, portal, portalKey, token, proxyOpts, "vod", Boolean(opts.bypass), logger).catch(() => [] as VodCategory[]),
-            stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
-              env,
-              ctx,
-              portal,
-              `type=vod&action=get_ordered_list&category=${encodeURIComponent(category)}&p=${page}&search=${encodeURIComponent(search)}&sortby=added&JsHttpRequest=1-xml`,
-              token,
-              proxyOpts,
-              logger
-            ),
-          ]);
+          const vodCats = await getVodCategories(env, ctx, portal, portalKey, token, proxyOpts, "vod", Boolean(opts.bypass), logger).catch(() => [] as VodCategory[]);
           const vCatMap = new Map<string, string>();
           for (const c of vodCats) vCatMap.set(String(c.id), c.title || "Series");
-          const vodRaw = Array.isArray(vodApi.data.js?.data) ? vodApi.data.js!.data : [];
-          const seriesLike = vodRaw.filter(
-            (it) => it.is_series === 1 || it.is_series === "1" || /series|show|serial/i.test(String(vCatMap.get(String(it.category_id || "")) || ""))
+
+          const seriesCat = category === "*" && !search
+            ? vodCats.find((c) => String(c.id) !== "*" && /series|show|serial/i.test(String(c.title || "")))
+            : undefined;
+          const targetCat = seriesCat ? String(seriesCat.id) : category;
+
+          const vodApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
+            env,
+            ctx,
+            portal,
+            `type=vod&action=get_ordered_list&category=${encodeURIComponent(targetCat)}&p=${page}&search=${encodeURIComponent(search)}&sortby=added&JsHttpRequest=1-xml`,
+            token,
+            proxyOpts,
+            logger
           );
+          const vodRaw = Array.isArray(vodApi.data.js?.data) ? vodApi.data.js!.data : [];
+          const seriesLike = seriesCat
+            ? vodRaw
+            : vodRaw.filter(
+                (it) => it.is_series === 1 || it.is_series === "1" || /series|show|serial/i.test(String(vCatMap.get(String(it.category_id || "")) || ""))
+              );
           if (seriesLike.length > 0) {
             effectiveCategories = vodCats.length > 0 ? vodCats : categories;
-            items = seriesLike.map((item, idx) => {
-              const catId = String(item.category_id || "");
-              const name = String(item.name || item.o_name || "Untitled");
-              return {
-                id: String(item.id ?? idx + 1),
-                name,
-                cmd: String(item.cmd || ""),
-                categoryId: catId,
-                groupTitle: vCatMap.get(catId) || "Series",
-                logo: normalizeLogoUrl(
-                  portal,
-                  item.screenshot_uri ? String(item.screenshot_uri) : item.logo ? String(item.logo) : "",
-                  "vod"
-                ),
-                year: item.year ? String(item.year) : undefined,
-                rating: item.rating_imdb ? String(item.rating_imdb) : undefined,
-                duration: item.time ? String(item.time) : undefined,
-                description: item.description ? String(item.description) : undefined,
-                hd: item.hd === 1 || item.hd === "1" || /\b(HD|FHD|4K|UHD)\b/i.test(name),
-                isSeries: true,
-              };
-            });
+            items = seriesLike.map((item, idx) => mapRawItem(item, idx, vCatMap, true));
             totalItems = Number(vodApi.data.js?.total_items ?? items.length) || items.length;
           }
         } catch (err) {

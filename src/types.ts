@@ -183,7 +183,7 @@ export interface ProxyNode {
   source?: string;
 }
 
-export type ProxyMode = "direct_first" | "proxy_first" | "direct_only";
+export type ProxyMode = "direct_first" | "proxy_first" | "proxy_only" | "direct_only";
 export type ProxySource = "all" | "geonode" | "proxifly";
 
 export interface ProxyFetchOptions {
@@ -199,6 +199,7 @@ export interface ProxyFetchOptions {
   timeoutMs: number;
   cacheTtl: number;
   fallbackDirect: boolean;
+  strictPinned?: boolean;
   preferredProxy?: ProxyNode | null;
   customProxy?: ProxyNode | null;
 }
@@ -206,6 +207,7 @@ export interface ProxyFetchOptions {
 export interface ProxyFetchResult {
   response: Response;
   usedProxy: string | null;
+  finalUrl?: string;
   attempts: Array<{ target: string; ok: boolean; status?: number; error?: string; durationMs: number }>;
 }
 

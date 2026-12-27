@@ -627,25 +627,18 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           </select>
         </div>
         <div class="field">
-          <label for="bProxy">Geonode Proxy Routing</label>
+          <label for="bProxy">Indian (IN) Proxy Routing</label>
           <select id="bProxy">
-            <option value="">Default (Env Setting)</option>
+            <option value="">Default (Portal Setting)</option>
+            <option value="only">Pinned IN Proxy Only (Strict)</option>
+            <option value="1">Force IN Proxy</option>
             <option value="0">Force Direct</option>
-            <option value="1">Force Geonode Proxy</option>
           </select>
         </div>
         <div class="field">
           <label for="bProxyCountry">Proxy Country</label>
           <select id="bProxyCountry">
-            <option value="">Any Country</option>
-            <option value="US">United States (US)</option>
-            <option value="GB">United Kingdom (GB)</option>
-            <option value="DE">Germany (DE)</option>
-            <option value="FR">France (FR)</option>
-            <option value="NL">Netherlands (NL)</option>
-            <option value="CA">Canada (CA)</option>
-            <option value="IN">India (IN)</option>
-            <option value="SG">Singapore (SG)</option>
+            <option value="IN">India Only (IN)</option>
           </select>
         </div>
         <div class="field">
@@ -740,24 +733,17 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             <option value="socks4">SOCKS4</option>
           </select>
           <select id="proxyCountryFilter">
-            <option value="">All Countries</option>
-            <option value="US">US</option>
-            <option value="GB">GB</option>
-            <option value="DE">DE</option>
-            <option value="FR">FR</option>
-            <option value="NL">NL</option>
-            <option value="CA">CA</option>
-            <option value="IN">IN</option>
-            <option value="SG">SG</option>
+            <option value="IN">India Only (IN)</option>
           </select>
           <select id="proxyScanMode" title="Scan target mode">
             <option value="auto">Auto (Active Portal)</option>
             <option value="connectivity">Connectivity Check</option>
           </select>
           <button id="proxyRefreshBtn" class="btn-sm">Refresh Pool</button>
-          <button id="proxyScanAllBtn" class="btn-primary btn-sm">🚀 Scan All Proxies</button>
+          <button id="proxyScanAllBtn" class="btn-primary btn-sm">🚀 Scan Active Portal</button>
+          <button id="autoProxyAllBtn" class="btn-primary btn-sm" style="background:linear-gradient(135deg,#10b981,#06b6d4);color:#041016;">⚡ Auto-Find Fastest IN (All Portals)</button>
           <button id="proxyStopScanBtn" class="btn-danger btn-sm hidden">Stop Scan</button>
-          <span class="pill" id="proxyMetaPill">Source: Geonode + Proxifly IN</span>
+          <span class="pill" id="proxyMetaPill">Source: Geonode IN + Proxifly IN</span>
         </div>
         <div id="scanProgressWrap" class="hidden" style="margin-bottom:14px;padding:12px 14px;border-radius:12px;background:rgba(3,7,18,0.82);border:1px solid var(--border-strong);">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-family:var(--mono);font-size:0.78rem;margin-bottom:8px;">
@@ -797,6 +783,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       <div id="tab-hits" class="hidden">
         <div class="toolbar">
           <button id="hitsRefreshBtn" class="btn-primary btn-sm">Refresh Hits</button>
+          <button id="hitsPruneBtn" class="btn-sm">Prune Non-IN</button>
           <button id="hitsExportBtn" class="btn-sm">Export JSON</button>
           <button id="hitsClearBtn" class="btn-danger btn-sm">Clear All</button>
           <span class="pill" id="hitsMetaPill">0 saved hits</span>
@@ -1260,7 +1247,8 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             '</select></div>' +
             '<div class="field"><label>Proxy Routing Mode</label><select name="proxyMode">' +
               '<option value="direct_first"' + (proxyModeVal === "direct_first" ? " selected" : "") + '>Direct First (fallback to proxy)</option>' +
-              '<option value="proxy_first"' + (proxyModeVal === "proxy_first" ? " selected" : "") + '>Proxy First (CUSTOM / Pinned / Geonode)</option>' +
+              '<option value="proxy_first"' + (proxyModeVal === "proxy_first" ? " selected" : "") + '>Proxy First (CUSTOM / Pinned IN / IN Pool)</option>' +
+              '<option value="proxy_only"' + (proxyModeVal === "proxy_only" ? " selected" : "") + '>Pinned IN Proxy Only (Strict TiviMate)</option>' +
               '<option value="direct_only"' + (proxyModeVal === "direct_only" ? " selected" : "") + '>Direct Only</option>' +
             '</select></div>' +
             '<div class="field"><label>Channel Sync Mode</label><select name="channelSyncMode">' +
@@ -1589,22 +1577,118 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             const pinRes = await apiFetch("/api/hits/pin", {}, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ portalId: activePortalId, proxy: bestHit.proxy }),
+              body: JSON.stringify({ portalId: activePortalId, proxy: bestHit.proxy, lockProxyOnly: true }),
             });
-            toast("Scan done! " + totalHits + " hits saved · Pinned " + pinRes.pinnedProxy);
+            toast("Scan done! " + totalHits + " IN hits saved · Locked " + pinRes.pinnedProxy);
           } catch {
             toast("Scan done! " + totalHits + " hits saved.");
           }
         } else {
           toast((state.stopScan ? "Scan stopped. " : "Scan complete! ") + totalHits + " hit" + (totalHits === 1 ? "" : "s") + " saved to KV.");
         }
-        label.textContent = (state.stopScan ? "Stopped at " : "Complete! Scanned ") + offset + " / " + total + " proxies.";
+        label.textContent = (state.stopScan ? "Stopped at " : "Complete! Scanned ") + offset + " / " + total + " IN proxies.";
         await loadSavedHits();
+        await loadPortals();
       } catch (err) {
         label.textContent = "Scan error: " + err.message;
         toast("Scan error: " + err.message);
       } finally {
         state.scanning = false;
+        scanBtn.disabled = false;
+        stopBtn.classList.add("hidden");
+      }
+    }
+
+    async function runAutoProxyAllPortals() {
+      if (state.scanning) return;
+      state.scanning = true;
+      state.stopScan = false;
+      const autoBtn = $("autoProxyAllBtn");
+      const scanBtn = $("proxyScanAllBtn");
+      const stopBtn = $("proxyStopScanBtn");
+      const wrap = $("scanProgressWrap");
+      const bar = $("scanProgressBar");
+      const label = $("scanProgressLabel");
+      const hitsLabel = $("scanHitsLabel");
+      const tbody = $("proxyTableBody");
+
+      autoBtn.disabled = true;
+      scanBtn.disabled = true;
+      stopBtn.classList.remove("hidden");
+      wrap.classList.remove("hidden");
+      bar.style.width = "0%";
+      hitsLabel.textContent = "0 IN hits saved";
+      label.textContent = "Auto-probing all portals with Indian (IN) proxies...";
+      tbody.innerHTML = "";
+
+      const maxPerPortal = 35;
+      let portalIndex = 0;
+      let offset = 0;
+      let totalHits = 0;
+      let totalPortals = Math.max(1, (state.portals || []).length);
+
+      try {
+        while (!state.stopScan) {
+          const res = await apiFetch("/api/portals/auto-proxy", {}, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              portalIndex,
+              offset,
+              batchSize: 5,
+              timeoutMs: 5500,
+              applyPin: true,
+              lockProxyOnly: true,
+            }),
+          });
+          totalPortals = res.totalPortals || totalPortals;
+          const pName = res.portal?.name || res.portal?.id || ("Portal " + (portalIndex + 1));
+          const items = res.results || [];
+          items.forEach((item) => {
+            const p = item.proxy;
+            if (item.hit) totalHits += 1;
+            const tr = document.createElement("tr");
+            tr.innerHTML =
+              "<td>" + escapeHtml(p.ip + ":" + p.port) + "</td>" +
+              '<td><span class="badge green">' + escapeHtml(pName) + "</span></td>" +
+              '<td><span class="badge">' + escapeHtml(p.protocol.toUpperCase()) + "</span></td>" +
+              "<td>IN</td>" +
+              "<td>" + escapeHtml(p.anonymityLevel || "unknown") + "</td>" +
+              '<td><span class="badge ' + (p.upTime >= 85 ? "green" : "amber") + '">' + escapeHtml(p.upTime + "%") + "</span></td>" +
+              "<td>" + escapeHtml(item.durationMs + " ms") + "</td>" +
+              "<td>" + (item.hit
+                ? '<span class="badge green">IN HIT' + (res.pinnedProxy && item.durationMs === res.bestHit?.durationMs ? " • PINNED" : "") + "</span>"
+                : '<span class="badge" style="color:var(--rose);border-color:rgba(251,113,133,0.4);">FAIL</span> <span style="font-size:0.7rem;color:var(--muted);">' + escapeHtml((item.error || "").slice(0, 32)) + "</span>") +
+              "</td>";
+            if (item.hit) {
+              tbody.prepend(tr);
+            } else {
+              tbody.appendChild(tr);
+            }
+          });
+
+          offset = res.nextOffset ?? (offset + items.length);
+          const pct = Math.min(100, Math.round((((portalIndex) + Math.min(1, offset / Math.max(1, Math.min(maxPerPortal, res.totalProxies || maxPerPortal)))) / totalPortals) * 100));
+          bar.style.width = pct + "%";
+          hitsLabel.textContent = totalHits + " IN hit" + (totalHits === 1 ? "" : "s") + " saved";
+          label.textContent = "[" + (portalIndex + 1) + "/" + totalPortals + "] " + pName + ": tested " + offset + " IN proxies" + (res.pinnedProxy ? " • Pinned " + res.pinnedProxy : "");
+
+          if (res.portalDone || offset >= maxPerPortal || items.length === 0) {
+            if (portalIndex + 1 >= totalPortals) break;
+            portalIndex += 1;
+            offset = 0;
+          }
+        }
+        toast((state.stopScan ? "Auto-find stopped. " : "Auto-find complete! ") + totalHits + " IN hit(s) saved & fastest pinned per portal.");
+        label.textContent = (state.stopScan ? "Stopped. " : "Complete! ") + totalHits + " IN hit(s) saved across " + totalPortals + " portal(s).";
+        await loadSavedHits();
+        await loadPortals();
+      } catch (err) {
+        label.textContent = "Auto-find error: " + err.message;
+        toast("Auto-find error: " + err.message);
+      } finally {
+        state.scanning = false;
+        autoBtn.disabled = false;
         scanBtn.disabled = false;
         stopBtn.classList.add("hidden");
       }
@@ -1793,12 +1877,23 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
 
     $("proxyRefreshBtn").addEventListener("click", () => loadProxies(true));
     $("proxyScanAllBtn").addEventListener("click", runProxyScanAll);
+    $("autoProxyAllBtn").addEventListener("click", runAutoProxyAllPortals);
     $("proxyStopScanBtn").addEventListener("click", () => { state.stopScan = true; toast("Stopping after current batch..."); });
     $("proxySourceFilter").addEventListener("change", () => loadProxies(false));
     $("proxyProtoFilter").addEventListener("change", () => loadProxies(false));
     $("proxyCountryFilter").addEventListener("change", () => loadProxies(false));
 
     $("hitsRefreshBtn").addEventListener("click", loadSavedHits);
+    $("hitsPruneBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/hits/prune-non-in", {}, { method: "POST" });
+        toast("Pruned " + (res.removedHits ?? 0) + " non-IN hits & " + (res.removedPinned ?? 0) + " non-IN pinned proxies");
+        await loadSavedHits();
+        await loadPortals();
+      } catch (err) {
+        toast("Prune failed: " + err.message);
+      }
+    });
     $("hitsClearBtn").addEventListener("click", async () => {
       try {
         const res = await apiFetch("/api/hits", { all: "1" }, { method: "DELETE" });

@@ -31,15 +31,16 @@ A feature-rich, modular **Cloudflare Workers** application (ES modules + TypeScr
   - Configure multiple named portals via `PORTALS_JSON` or dynamically via the dashboard (`POST /api/portals`, stored in KV)
   - Pass ad-hoc credentials via URL query params (`?host=...&mac=...`) when `ALLOW_QUERY_CREDENTIALS="true"`
   - Set `API_KEY` as a Wrangler secret to protect every API & playlist endpoint using constant-time SHA-256 verification (`?key=...`, `X-API-Key`, or `Authorization: Bearer ...`).
-- **Multi-Source Proxy Integration (Geonode + Proxifly IN)**:
-  - Merges & caches live `http`, `https`, `socks5`, and `socks4` (SOCKS4a) proxies in Workers KV from:
-    - Geonode API (`https://proxylist.geonode.com/api/proxy-list`)
+- **India-Only (`IN`) Multi-Source Proxy Integration (Geonode IN + Proxifly IN)**:
+  - Strictly enforces **Indian (`IN`) proxies only** across pools, saved hits, and pinned portal proxies (`http`, `https`, `socks5`, and `socks4` SOCKS4a) from:
+    - Geonode API (`sort_by=latency&sort_type=asc&country=IN`)
     - Proxifly India list (`https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/countries/IN/data.txt`) via `PROXY_EXTRA_URLS`
-  - Routes upstream HTTP/HTTPS requests over `cloudflare:sockets` with automatic proxy rotation/failover (and optional direct fallback)
-  - Per-request overrides: `?source=all|proxifly|geonode`, `?proxy=1`, `?proxy=0`, `?proxy_country=IN`, `?proxy_protocol=http|https|socks5|socks4`
+  - **Auto-Find Fastest IN (All Portals)** (`POST /api/portals/auto-proxy`) probes all portals using Indian proxies, saves every working hit in `STALKER_KV`, pins the lowest-latency IN proxy onto each portal, and locks `proxyMode="proxy_only"`.
+  - **Strict TiviMate Playback**: When `proxyMode="proxy_only"` (or `?proxy=only` / `?strict_proxy=1`), playback routes strictly through that portal's pinned Indian proxy with **no** direct fallback and **no** non-IN proxies.
+  - Per-request overrides: `?source=all|proxifly|geonode`, `?proxy=only|1|0`, `?proxy_protocol=http|https|socks5|socks4`
   - Inspect & test proxies at `/api/proxies` and `/api/proxies/test?ip=...&port=...&protocol=http`
-  - **Note on TiviMate VOD & Series**: `/playlist.m3u8` only contains Live TV. Add `/vod.m3u8`, `/series.m3u8`, or `/all.m3u8` for Movies & Shows in M3U mode.
-  - **Note on public proxies**: Free public proxies vary widely in uptime/speed, and Cloudflare Workers blocks outbound TCP sockets to private/loopback and Cloudflare IP ranges. Keep `PROXY_ENABLED="false"` for lowest latency and enable `?proxy=1` only when needed.
+  - **Note on TiviMate VOD & Series**: `/playlist.m3u8` only contains Live TV. Add `/vod.m3u8`, `/series.m3u8`, or `/all.m3u8` for Movies & Shows in M3U mode. Every generated stream URL is permanently pinned to its respective `portal=<id>`.
+  - **Note on public proxies**: Free public proxies vary widely in uptime/speed, and Cloudflare Workers blocks outbound TCP sockets to private/loopback and Cloudflare IP ranges.
 
 ---
 

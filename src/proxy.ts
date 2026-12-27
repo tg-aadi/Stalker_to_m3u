@@ -177,14 +177,14 @@ export function buildGeonodeUrl(options: Pick<ProxyFetchOptions, "apiUrl" | "pro
   const url = new URL(options.apiUrl || "https://proxylist.geonode.com/api/proxy-list");
   url.searchParams.set("limit", String(limit));
   url.searchParams.set("page", "1");
-  url.searchParams.set("sort_by", "lastChecked");
-  url.searchParams.set("sort_type", "desc");
+  url.searchParams.set("sort_by", "latency");
+  url.searchParams.set("sort_type", "asc");
   if (options.protocol) {
     url.searchParams.set("protocols", options.protocol);
   }
-  if (options.country) {
-    url.searchParams.set("country", options.country.toUpperCase());
-  }
+  // Enforce India-only proxies
+  const country = (options.country || "IN").toUpperCase();
+  url.searchParams.set("country", country === "IN" ? "IN" : "IN");
   return url.toString();
 }
 
@@ -199,7 +199,9 @@ export async function getProxyPool(
   logger?: RequestLogger
 ): Promise<{ proxies: ProxyNode[]; cached: boolean; sourceUrl: string; sources: string[] }> {
   const sourceMode = options.source || "all";
-  const geonodeUrl = buildGeonodeUrl(options, 60);
+  // Enforce Indian proxies ONLY across all sources
+  const enforcedCountry = "IN";
+  const geonodeUrl = buildGeonodeUrl({ ...options, country: enforcedCountry }, 40);
   const extraUrls = (options.extraUrls && options.extraUrls.length > 0)
     ? options.extraUrls
     : [DEFAULT_PROXIFLY_IN_URL];
@@ -209,12 +211,15 @@ export async function getProxyPool(
   if (sourceMode === "all" || sourceMode === "proxifly") activeSources.push(...extraUrls);
 
   const primarySourceUrl = activeSources[0] || geonodeUrl;
-  const cacheKey = `proxies:v2:${sourceMode}:${options.protocol || "any"}:${options.country || "all"}:${options.minUptime}`;
+  const cacheKey = `proxies:v3:${sourceMode}:${options.protocol || "any"}:${enforcedCountry}:${options.minUptime}`;
 
   if (!forceRefresh) {
     const cached = await cacheGetJson<ProxyNode[]>(env, cacheKey);
     if (cached && cached.length > 0) {
-      return { proxies: cached, cached: true, sourceUrl: primarySourceUrl, sources: activeSources };
+      const onlyIn = cached.filter((n) => (n.country || "").toUpperCase() === "IN");
+      if (onlyIn.length > 0) {
+        return { proxies: onlyIn, cached: true, sourceUrl: primarySourceUrl, sources: activeSources };
+      }
     }
   }
 
@@ -232,9 +237,11 @@ export async function getProxyPool(
       });
       if (resp.ok) {
         const data = (await resp.json()) as GeonodeResponse;
-        let nodes = normalizeGeonodeProxies(data.data ?? [], options.protocol, options.minUptime);
+        let nodes = normalizeGeonodeProxies(data.data ?? [], options.protocol, options.minUptime)
+          .filter((n) => n.country === "IN");
         if (nodes.length === 0 && options.minUptime > 0) {
-          nodes = normalizeGeonodeProxies(data.data ?? [], options.protocol, 0);
+          nodes = normalizeGeonodeProxies(data.data ?? [], options.protocol, 0)
+            .filter((n) => n.country === "IN");
         }
         nodes.forEach((n) => { n.source = "geonode"; });
         fetchedLists.push(nodes);
@@ -261,8 +268,8 @@ export async function getProxyPool(
             sourceUrl: textUrl,
             sourceLabel: "proxifly",
             preferredProtocol: options.protocol,
-            countryFilter: options.country,
-          });
+            countryFilter: enforcedCountry,
+          }).filter((n) => n.country === "IN");
           fetchedLists.push(nodes);
         }
       } catch (err) {
@@ -274,7 +281,7 @@ export async function getProxyPool(
     }
   }
 
-  // Merge and deduplicate across sources while interleaving so both Geonode & Proxifly are sampled
+  // Merge and deduplicate across sources while interleaving so both Geonode IN & Proxifly IN are sampled
   const seen = new Set<string>();
   const proxies: ProxyNode[] = [];
   const maxLen = fetchedLists.reduce((m, list) => Math.max(m, list.length), 0);
@@ -282,6 +289,7 @@ export async function getProxyPool(
     for (const list of fetchedLists) {
       const node = list[i];
       if (!node) continue;
+      if ((node.country || "").toUpperCase() !== "IN") continue;
       const key = `${node.protocol}://${node.ip}:${node.port}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -742,6 +750,34 @@ async function fetchThroughProxyOnce(
   }
 }
 
+async function fetchThroughProxyWithUrl(
+  targetUrl: string,
+  init: RequestInit,
+  proxy: ProxyNode,
+  timeoutMs: number,
+  maxRedirects = 3
+): Promise<{ response: Response; finalUrl: string }> {
+  let currentUrl = targetUrl;
+  let currentInit = init;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const resp = await fetchThroughProxyOnce(currentUrl, currentInit, proxy, timeoutMs);
+    const isRedirect = resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308;
+    const location = resp.headers.get("location");
+    if (!isRedirect || !location || currentInit.redirect === "manual" || hop === maxRedirects) {
+      return { response: resp, finalUrl: currentUrl };
+    }
+    try {
+      currentUrl = new URL(location, currentUrl).toString();
+      if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && (currentInit.method || "GET").toUpperCase() === "POST")) {
+        currentInit = { ...currentInit, method: "GET", body: undefined };
+      }
+    } catch {
+      return { response: resp, finalUrl: currentUrl };
+    }
+  }
+  throw new Error("Exceeded maximum proxy redirects");
+}
+
 export async function fetchThroughProxy(
   targetUrl: string,
   init: RequestInit,
@@ -749,21 +785,8 @@ export async function fetchThroughProxy(
   timeoutMs: number,
   maxRedirects = 3
 ): Promise<Response> {
-  let currentUrl = targetUrl;
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const resp = await fetchThroughProxyOnce(currentUrl, init, proxy, timeoutMs);
-    const isRedirect = resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308;
-    const location = resp.headers.get("location");
-    if (!isRedirect || !location || init.redirect === "manual" || hop === maxRedirects) {
-      return resp;
-    }
-    try {
-      currentUrl = new URL(location, currentUrl).toString();
-    } catch {
-      return resp;
-    }
-  }
-  throw new Error("Exceeded maximum proxy redirects");
+  const { response } = await fetchThroughProxyWithUrl(targetUrl, init, proxy, timeoutMs, maxRedirects);
+  return response;
 }
 
 function shouldFallbackFromDirect(status: number): boolean {
@@ -771,8 +794,7 @@ function shouldFallbackFromDirect(status: number): boolean {
 }
 
 /**
- * Fetches a URL supporting direct_only, direct_first (default — fast & resilient),
- * and proxy_first modes with customProxy -> preferredProxy -> Geonode pool failover.
+ * Fetches a URL supporting direct_only, direct_first, proxy_first, and proxy_only (strict IN pinned proxy) modes.
  */
 export async function proxyFetch(
   env: AppEnv,
@@ -798,7 +820,7 @@ export async function proxyFetch(
 
   if (effectiveMode === "direct_only") {
     const response = await doDirect("direct");
-    return { response, usedProxy: null, attempts };
+    return { response, usedProxy: null, finalUrl: response.url || targetUrl, attempts };
   }
 
   let directFallbackResponse: Response | null = null;
@@ -806,7 +828,7 @@ export async function proxyFetch(
     try {
       const response = await doDirect("direct");
       if (!shouldFallbackFromDirect(response.status)) {
-        return { response, usedProxy: null, attempts };
+        return { response, usedProxy: null, finalUrl: response.url || targetUrl, attempts };
       }
       directFallbackResponse = response;
       logger?.warn("direct_fetch_blocked_trying_proxy", { targetUrl, status: response.status });
@@ -817,10 +839,12 @@ export async function proxyFetch(
     }
   }
 
-  // Build deduplicated proxy candidate list: customProxy -> preferredProxy -> Geonode pool
+  // Build deduplicated Indian-only proxy candidate list: customProxy -> preferredProxy -> IN pool
   const candidates: ProxyNode[] = [];
   const seen = new Set<string>();
   const addCandidate = (node: ProxyNode) => {
+    const c = (node.country || "").toUpperCase();
+    if (c !== "IN" && c !== "CUSTOM") return;
     const key = `${node.protocol}://${node.ip}:${node.port}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -834,10 +858,11 @@ export async function proxyFetch(
     addCandidate(options.preferredProxy);
   }
 
-  // Only fetch the Geonode pool if we need additional fallback candidates
-  if (candidates.length < Math.max(options.maxAttempts, 2)) {
+  // When strictPinned is set in proxy_only mode, use ONLY the portal's pinned IN proxy (and/or customProxy)
+  const skipPoolFallback = effectiveMode === "proxy_only" && Boolean(options.strictPinned) && candidates.length > 0;
+  if (!skipPoolFallback && candidates.length < Math.max(options.maxAttempts, 2)) {
     try {
-      const pool = await getProxyPool(env, ctx, options, false, logger);
+      const pool = await getProxyPool(env, ctx, { ...options, country: "IN" }, false, logger);
       const topSlice = pool.proxies.slice(0, Math.min(pool.proxies.length, 15));
       if (topSlice.length > 0) {
         const startIdx = Math.floor(Math.random() * topSlice.length);
@@ -847,20 +872,20 @@ export async function proxyFetch(
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      logger?.warn("geonode_pool_load_failed", { error: message });
-      attempts.push({ target: "geonode-api", ok: false, error: message, durationMs: 0 });
+      logger?.warn("proxy_pool_load_failed", { error: message });
+      attempts.push({ target: "in-proxy-pool", ok: false, error: message, durationMs: 0 });
     }
   }
 
-  const perProxyTimeout = Math.min(options.timeoutMs, 5500);
+  const perProxyTimeout = Math.min(options.timeoutMs, 6000);
   for (const node of candidates) {
     const label = `${node.protocol}://${node.ip}:${node.port} (${node.country})`;
     const start = Date.now();
     try {
-      const response = await fetchThroughProxy(targetUrl, init, node, perProxyTimeout);
+      const { response, finalUrl } = await fetchThroughProxyWithUrl(targetUrl, init, node, perProxyTimeout);
       attempts.push({ target: label, ok: true, status: response.status, durationMs: Date.now() - start });
       logger?.info("proxy_fetch_succeeded", { proxy: label, status: response.status, durationMs: Date.now() - start });
-      return { response, usedProxy: label, attempts };
+      return { response, usedProxy: label, finalUrl, attempts };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       attempts.push({ target: label, ok: false, error: message, durationMs: Date.now() - start });
@@ -869,14 +894,15 @@ export async function proxyFetch(
   }
 
   if (directFallbackResponse) {
-    return { response: directFallbackResponse, usedProxy: null, attempts };
+    return { response: directFallbackResponse, usedProxy: null, finalUrl: directFallbackResponse.url || targetUrl, attempts };
   }
 
+  // NEVER fall back to direct in proxy_only mode
   if (effectiveMode === "proxy_first" && options.fallbackDirect) {
     const response = await doDirect("direct-fallback");
-    return { response, usedProxy: null, attempts };
+    return { response, usedProxy: null, finalUrl: response.url || targetUrl, attempts };
   }
 
-  const lastError = attempts[attempts.length - 1]?.error || "No working proxy available";
-  throw new Error(`All fetch attempts failed: ${lastError}`);
+  const lastError = attempts[attempts.length - 1]?.error || "No working Indian (IN) proxy available";
+  throw new Error(`All IN proxy attempts failed: ${lastError}`);
 }

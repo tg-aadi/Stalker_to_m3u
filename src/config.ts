@@ -126,7 +126,7 @@ function isValidChannelSyncMode(v: string | undefined): v is ChannelSyncMode {
 }
 
 function isValidProxyMode(v: string | undefined): v is ProxyMode {
-  return v === "direct_first" || v === "proxy_first" || v === "direct_only";
+  return v === "direct_first" || v === "proxy_first" || v === "proxy_only" || v === "direct_only";
 }
 
 export async function loadAllPortals(env: AppEnv): Promise<Array<{ portal: PortalConfig; source: SafePortalSummary["source"] }>> {
@@ -377,34 +377,49 @@ export function resolveProxyOptions(
   url: URL,
   portal?: PortalConfig | null
 ): ProxyFetchOptions {
-  const qProxy = url.searchParams.get("proxy");
+  const qProxy = url.searchParams.get("proxy")?.trim().toLowerCase() ?? null;
+  const strictParam = parseBool(url.searchParams.get("strict_proxy"), false);
   const customProxy = parseCustomProxyUrl(env.CUSTOM_PROXY_URL);
+  const rawPreferred = portal?.preferredProxy ?? null;
+  const preferredProxy =
+    rawPreferred && ((rawPreferred.country || "").toUpperCase() === "IN" || (rawPreferred.country || "").toUpperCase() === "CUSTOM")
+      ? rawPreferred
+      : null;
   const envEnabled = parseBool(env.PROXY_ENABLED, false);
 
   let mode: ProxyMode = "direct_first";
   let enabled = false;
+  let strictPinned = strictParam;
 
-  if (qProxy !== null) {
+  if (qProxy === "only" || qProxy === "strict" || strictParam) {
+    mode = "proxy_only";
+    enabled = true;
+    strictPinned = Boolean(preferredProxy || customProxy);
+  } else if (qProxy !== null) {
     if (parseBool(qProxy, false)) {
-      mode = "proxy_first";
+      mode = preferredProxy || customProxy ? "proxy_only" : "proxy_first";
       enabled = true;
     } else {
       mode = "direct_only";
       enabled = false;
     }
+  } else if (portal?.proxyMode === "proxy_only") {
+    mode = "proxy_only";
+    enabled = true;
+    strictPinned = Boolean(preferredProxy || customProxy);
   } else if (portal?.proxyMode) {
     mode = portal.proxyMode;
-    enabled = portal.proxyMode === "proxy_first" || Boolean(customProxy || portal?.preferredProxy);
+    enabled = portal.proxyMode === "proxy_first" || Boolean(customProxy || preferredProxy);
   } else if (portal?.useProxy === false) {
     mode = "direct_only";
     enabled = false;
   } else if (portal?.useProxy === true || envEnabled) {
-    mode = "proxy_first";
+    mode = preferredProxy || customProxy ? "proxy_only" : "proxy_first";
     enabled = true;
   } else {
-    // Default: fast direct connection first, automatic fallback to customProxy / pinned proxy / Geonode on block or failure
+    // Default: fast direct connection first, automatic fallback to customProxy / pinned IN proxy / IN pool
     mode = "direct_first";
-    enabled = Boolean(customProxy || portal?.preferredProxy);
+    enabled = Boolean(customProxy || preferredProxy);
   }
 
   const qProto = url.searchParams.get("proxy_protocol")?.trim().toLowerCase();
@@ -413,14 +428,8 @@ export function resolveProxyOptions(
     ? qProto
     : portal?.proxyProtocol ?? (isValidProtocol(envProto) ? envProto : "http");
 
-  const country = (
-    url.searchParams.get("proxy_country") ??
-    portal?.proxyCountry ??
-    env.PROXY_COUNTRY ??
-    ""
-  )
-    .trim()
-    .toUpperCase();
+  // Always enforce Indian (IN) proxies only
+  const country = "IN";
 
   const qSource = (url.searchParams.get("source") || url.searchParams.get("proxy_source") || env.PROXY_SOURCE || "all")
     .trim()
@@ -445,8 +454,9 @@ export function resolveProxyOptions(
     maxAttempts: Math.min(8, parseIntEnv(env.PROXY_MAX_ATTEMPTS, 3, 1)),
     timeoutMs: parseIntEnv(env.PROXY_TIMEOUT_MS, 7000, 1500),
     cacheTtl: parseIntEnv(env.PROXY_CACHE_TTL, 300, 60),
-    fallbackDirect: parseBool(env.PROXY_FALLBACK_DIRECT, true),
-    preferredProxy: portal?.preferredProxy ?? null,
+    fallbackDirect: mode === "proxy_only" ? false : parseBool(env.PROXY_FALLBACK_DIRECT, true),
+    strictPinned,
+    preferredProxy,
     customProxy,
   };
 }

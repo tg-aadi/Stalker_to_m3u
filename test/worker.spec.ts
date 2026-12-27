@@ -104,6 +104,12 @@ describe("crypto & config helpers", () => {
     const forcedProxy = resolveProxyOptions(baseEnv, new URL("https://example.com/api/status?proxy=1"), samplePortal);
     expect(forcedProxy.mode).toBe("proxy_first");
     expect(forcedProxy.enabled).toBe(true);
+    expect(forcedProxy.country).toBe("IN");
+
+    const strictOnly = resolveProxyOptions(baseEnv, new URL("https://example.com/api/status?proxy=only"), samplePortal);
+    expect(strictOnly.mode).toBe("proxy_only");
+    expect(strictOnly.fallbackDirect).toBe(false);
+    expect(strictOnly.country).toBe("IN");
 
     const forcedDirect = resolveProxyOptions(baseEnv, new URL("https://example.com/api/status?proxy=0"), samplePortal);
     expect(forcedDirect.mode).toBe("direct_only");
@@ -158,7 +164,7 @@ describe("M3U generator & filtering", () => {
     expect(m3u).toContain("Portal | Info");
     expect(m3u).toContain('catchup="default"');
     expect(m3u).toContain("#EXTVLCOPT:http-user-agent=VLC/3.0.20");
-    expect(m3u).toContain("https://worker.example.com/101.m3u8?portal=demo&mode=proxy&proxy=1&proxy_country=DE&ua=VLC%2F3.0.20");
+    expect(m3u).toContain("https://worker.example.com/101.m3u8?portal=demo&mode=proxy&proxy=1&proxy_country=IN&ua=VLC%2F3.0.20");
     expect(m3u).toContain("VOD | Sci-Fi");
     expect(m3u).toContain("/stream/vod/m1.mp4?");
   });
@@ -239,6 +245,8 @@ describe("Geonode proxy helpers & HTTP tunnel parsers", () => {
     expect(url).toContain("limit=40");
     expect(url).toContain("protocols=http");
     expect(url).toContain("country=IN");
+    expect(url).toContain("sort_by=latency");
+    expect(url).toContain("sort_type=asc");
   });
 
   it("parses raw HTTP/1.1 response head", () => {
@@ -366,7 +374,32 @@ describe("Workers runtime KV & HTTP endpoints", () => {
     expect(found?.macMasked).toBe("00:1A:79:**:**:33");
   });
 
-  it("saves, lists, pins, unpins, and deletes proxy hits in STALKER_KV", async () => {
+  it("saves, lists, pins, unpins, and deletes IN-only proxy hits in STALKER_KV", async () => {
+    const rejectedResp = await exports.default.fetch("https://example.com/api/hits", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "portal",
+        portalId: "test-portal",
+        proxy: {
+          id: "p-de",
+          ip: "198.51.100.11",
+          port: 8080,
+          protocol: "http",
+          protocols: ["http"],
+          country: "DE",
+          city: "Berlin",
+          anonymityLevel: "elite",
+          latency: 80,
+          responseTime: 120,
+          speed: 500,
+          upTime: 96,
+          lastChecked: 1700000000,
+        },
+      }),
+    });
+    expect(rejectedResp.status).toBe(400);
+
     const saveResp = await exports.default.fetch("https://example.com/api/hits", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -386,8 +419,8 @@ describe("Workers runtime KV & HTTP endpoints", () => {
           port: 8080,
           protocol: "http",
           protocols: ["http"],
-          country: "DE",
-          city: "Berlin",
+          country: "IN",
+          city: "Mumbai",
           anonymityLevel: "elite",
           latency: 80,
           responseTime: 120,

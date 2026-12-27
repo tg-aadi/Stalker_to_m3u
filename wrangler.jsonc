@@ -35,13 +35,13 @@
     "TOKEN_CACHE_TTL": "1800",
     "PLAYLIST_CACHE_TTL": "900",
     "VOD_CACHE_TTL": "1800",
-    // Proxy configuration (merges Geonode API + Proxifly IN list by default)
+    // Proxy configuration (India-only proxies from Geonode IN + Proxifly IN)
     "PROXY_ENABLED": "false",
     "PROXY_SOURCE": "all",
     "PROXY_API_URL": "https://proxylist.geonode.com/api/proxy-list",
     "PROXY_EXTRA_URLS": "https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/countries/IN/data.txt",
     "PROXY_PROTOCOL": "http",
-    "PROXY_COUNTRY": "",
+    "PROXY_COUNTRY": "IN",
     "PROXY_MIN_UPTIME": "70",
     "PROXY_MAX_ATTEMPTS": "3",
     "PROXY_TIMEOUT_MS": "7000",

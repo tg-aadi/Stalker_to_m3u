@@ -16,9 +16,11 @@ import {
   clearPinnedProxy,
   clearSavedHits,
   deleteSavedHit,
+  isIndianProxy,
   listPinnedProxies,
   listSavedHits,
   makeHitId,
+  pruneNonIndianHits,
   saveHit,
   saveHits,
   setPinnedProxy,
@@ -93,7 +95,7 @@ function parsePlaylistOptions(url: URL, env: AppEnv, type: PlaylistOptions["type
 
 function getPassthroughParams(url: URL): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const key of ["portal", "key", "proxy", "proxy_country", "proxy_protocol", "ua", "host", "mac", "serial", "device_id", "device_id_2", "stb_type", "protocol"]) {
+  for (const key of ["portal", "key", "proxy", "strict_proxy", "proxy_country", "proxy_protocol", "ua", "host", "mac", "serial", "device_id", "device_id_2", "stb_type", "protocol"]) {
     const val = url.searchParams.get(key);
     if (val) out[key] = val;
   }
@@ -232,7 +234,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       defaultStreamMode: env.DEFAULT_STREAM_MODE === "proxy" ? "proxy" : "redirect",
       defaultProxyEnabled: parseBool(env.PROXY_ENABLED, false),
       defaultProxyProtocol: env.PROXY_PROTOCOL || "http",
-      defaultProxyCountry: (env.PROXY_COUNTRY || "").toUpperCase(),
+      defaultProxyCountry: "IN",
       proxyApiUrl: env.PROXY_API_URL || "https://proxylist.geonode.com/api/proxy-list",
       allowQueryCredentials: parseBool(env.ALLOW_QUERY_CREDENTIALS, true),
     });
@@ -253,6 +255,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       authEnabled: Boolean(env.API_KEY?.trim()),
       kvBound: Boolean(env.STALKER_KV),
       proxyEnabled: parseBool(env.PROXY_ENABLED, false),
+      proxyCountry: "IN",
       proxySource: env.PROXY_API_URL || "https://proxylist.geonode.com/api/proxy-list",
       ts: new Date().toISOString(),
     });
@@ -347,17 +350,185 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     });
   }
 
-  // Multi-source proxy pool inspection & live test routes (Geonode + Proxifly IN)
+  // Auto-probe portals through Indian (IN) proxies only, save every working hit,
+  // and pin the lowest-latency IN proxy onto each portal (optionally locking proxyMode="proxy_only").
+  if (path === "/api/portals/auto-proxy" && request.method === "POST") {
+    const body = (await request.json().catch(() => ({}))) as {
+      portalId?: string;
+      portalIndex?: number;
+      offset?: number;
+      batchSize?: number;
+      timeoutMs?: number;
+      protocols?: string[];
+      applyPin?: boolean;
+      lockProxyOnly?: boolean;
+      onlySavedHits?: boolean;
+    };
+
+    // Prune any legacy non-IN entries first
+    await pruneNonIndianHits(env);
+
+    const allPortals = await loadAllPortals(env);
+    if (allPortals.length === 0) {
+      return jsonResponse({ error: "No portals configured" }, 400);
+    }
+
+    let targetEntry = allPortals[0];
+    let portalIndex = 0;
+    if (body.portalId?.trim()) {
+      const idx = allPortals.findIndex((e) => e.portal.id === body.portalId!.trim().toLowerCase());
+      if (idx < 0) return jsonResponse({ error: "Portal not found" }, 404);
+      targetEntry = allPortals[idx];
+      portalIndex = idx;
+    } else {
+      portalIndex = Math.max(0, Math.min(allPortals.length - 1, Number(body.portalIndex) || 0));
+      targetEntry = allPortals[portalIndex];
+    }
+
+    const offset = Math.max(0, Number.parseInt(String(body.offset ?? 0), 10) || 0);
+    const batchSize = Math.min(6, Math.max(1, Number.parseInt(String(body.batchSize ?? 5), 10) || 5));
+    const timeoutMs = Math.min(9000, Math.max(2000, Number.parseInt(String(body.timeoutMs ?? 5500), 10) || 5500));
+    const applyPin = body.applyPin !== false;
+    const lockProxyOnly = body.lockProxyOnly !== false;
+    const onlySavedHits = Boolean(body.onlySavedHits);
+
+    // Build deduplicated Indian (IN) candidate list: saved IN hits first (fastest first), then Proxifly+Geonode IN pools
+    const baseProxyOpts = resolveProxyOptions(env, url, targetEntry.portal);
+    const candidates: ProxyNode[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (node: ProxyNode) => {
+      if ((node.country || "").toUpperCase() !== "IN") return;
+      const key = `${node.protocol}://${node.ip}:${node.port}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push({ ...node, country: "IN" });
+    };
+
+    const existingHits = await listSavedHits(env);
+    for (const h of existingHits) {
+      if (h.proxy) pushCandidate(h.proxy);
+    }
+
+    if (!onlySavedHits) {
+      const requestedProtos = Array.isArray(body.protocols) && body.protocols.length > 0
+        ? body.protocols
+            .map((p) => String(p).toLowerCase())
+            .filter((p): p is ProxyProtocol => p === "http" || p === "https" || p === "socks5" || p === "socks4")
+        : (["http", "socks5", "socks4"] as ProxyProtocol[]);
+      const poolResults = await Promise.all(
+        requestedProtos.map((proto) =>
+          getProxyPool(env, ctx, { ...baseProxyOpts, country: "IN", protocol: proto, source: "all" }, false, logger).catch(
+            () => ({ proxies: [] as ProxyNode[] })
+          )
+        )
+      );
+      const maxLen = poolResults.reduce((m, r) => Math.max(m, r.proxies.length), 0);
+      for (let i = 0; i < maxLen; i++) {
+        for (const r of poolResults) {
+          if (r.proxies[i]) pushCandidate(r.proxies[i]);
+        }
+      }
+    }
+
+    const totalProxies = candidates.length;
+    const batch = candidates.slice(offset, offset + batchSize);
+    const portal = targetEntry.portal;
+    const portalSummary = toSafePortalSummary(portal, targetEntry.source);
+
+    const results = await Promise.all(batch.map((node) => probePortalViaProxy(portal, node, timeoutMs)));
+    const hitItems = results.filter((r) => r.hit).sort((a, b) => a.durationMs - b.durationMs);
+    const now = Date.now();
+
+    let pinnedProxyLabel: string | null = null;
+    let bestHit: { proxy: string; durationMs: number; expires?: string } | null = null;
+
+    if (hitItems.length > 0) {
+      const toSave: SavedHit[] = hitItems.map((r) => ({
+        id: makeHitId(portal.id, r.proxy.protocol, r.proxy.ip, r.proxy.port),
+        mode: "portal",
+        portalId: portal.id,
+        portalName: portal.name,
+        portalHost: portal.host,
+        portalProtocol: portal.protocol,
+        macMasked: portalSummary.macMasked,
+        proxy: { ...r.proxy, country: "IN" },
+        status: r.status ?? 200,
+        durationMs: r.durationMs,
+        tokenReceived: r.tokenReceived,
+        serverIp: r.serverIp,
+        expires: r.expires,
+        tariff: r.tariff,
+        maxOnline: r.maxOnline,
+        sample: r.sample,
+        verifiedAt: now,
+      }));
+      await saveHits(env, toSave);
+      for (const r of hitItems) r.saved = true;
+
+      const fastest = hitItems[0];
+      bestHit = {
+        proxy: `${fastest.proxy.protocol}://${fastest.proxy.ip}:${fastest.proxy.port} (IN)`,
+        durationMs: fastest.durationMs,
+        expires: fastest.expires,
+      };
+
+      if (applyPin && portal.id !== "query") {
+        // Compare against previously recorded fastest verified IN portal hit in KV
+        const prevBest = existingHits.find(
+          (h) => h.mode === "portal" && h.portalId === portal.id && h.proxy.country === "IN"
+        );
+        const currentPinned = portal.preferredProxy && portal.preferredProxy.country === "IN" ? portal.preferredProxy : null;
+        const shouldReplace =
+          !currentPinned ||
+          !prevBest ||
+          fastest.durationMs <= prevBest.durationMs;
+
+        if (shouldReplace) {
+          await setPinnedProxy(env, portal.id, { ...fastest.proxy, country: "IN" });
+          pinnedProxyLabel = bestHit.proxy;
+          if (lockProxyOnly && targetEntry.source === "kv") {
+            await patchKvPortal(env, portal.id, {
+              proxyMode: "proxy_only",
+              useProxy: true,
+              proxyCountry: "IN",
+            });
+          }
+          const pKey = await getPortalCacheKey(portal);
+          await invalidateSession(env, pKey);
+        }
+      }
+    }
+
+    const nextOffset = offset + batch.length;
+    const portalDone = nextOffset >= totalProxies;
+    const allDone = portalDone && portalIndex >= allPortals.length - 1;
+
+    return jsonResponse({
+      portal: portalSummary,
+      portalIndex,
+      totalPortals: allPortals.length,
+      totalProxies,
+      offset,
+      batchSize: batch.length,
+      nextOffset,
+      portalDone,
+      allDone,
+      hitsFound: hitItems.length,
+      bestHit,
+      pinnedProxy: pinnedProxyLabel,
+      results,
+    });
+  }
+
+  // Multi-source Indian (IN) proxy pool inspection & live test routes (Geonode IN + Proxifly IN)
   if (path === "/api/proxies") {
     const proxyOpts = resolveProxyOptions(env, url, null);
     const aliasProto = url.searchParams.get("protocol")?.trim().toLowerCase();
     if (!url.searchParams.has("proxy_protocol") && (aliasProto === "http" || aliasProto === "https" || aliasProto === "socks5" || aliasProto === "socks4")) {
       proxyOpts.protocol = aliasProto;
     }
-    const aliasCountry = url.searchParams.get("country")?.trim().toUpperCase();
-    if (!url.searchParams.has("proxy_country") && aliasCountry !== undefined) {
-      proxyOpts.country = aliasCountry;
-    }
+    // Always enforce Indian (IN) proxies only
+    proxyOpts.country = "IN";
     const refresh = parseBool(url.searchParams.get("refresh"), false);
     const pool = await getProxyPool(env, ctx, proxyOpts, refresh, logger);
     return jsonResponse({
@@ -365,7 +536,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       cached: pool.cached,
       source: proxyOpts.source || "all",
       protocol: proxyOpts.protocol,
-      country: proxyOpts.country,
+      country: "IN",
       sourceUrl: pool.sourceUrl,
       sources: pool.sources,
       proxies: pool.proxies,
@@ -452,9 +623,8 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
         proxyOpts.protocol = p;
       }
     }
-    if (typeof body.country === "string") {
-      proxyOpts.country = body.country.trim().toUpperCase();
-    }
+    // Enforce Indian (IN) proxies only
+    proxyOpts.country = "IN";
     if (body.minUptime !== undefined) {
       proxyOpts.minUptime = Math.max(0, Number(body.minUptime) || 0);
     }
@@ -602,6 +772,9 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       if (!body || !body.proxy?.ip || !body.proxy?.port) {
         return jsonResponse({ error: "proxy.ip and proxy.port are required" }, 400);
       }
+      if (!isIndianProxy(body.proxy)) {
+        return jsonResponse({ error: "Only Indian (IN) proxies are allowed" }, 400);
+      }
       const portalId = (body.portalId || "manual").trim().toLowerCase();
       const hit: SavedHit = {
         id: makeHitId(portalId, body.proxy.protocol || "http", body.proxy.ip, body.proxy.port),
@@ -612,7 +785,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
         portalProtocol: body.portalProtocol,
         macMasked: body.macMasked,
         targetUrl: body.targetUrl,
-        proxy: body.proxy,
+        proxy: { ...body.proxy, country: (body.proxy.country || "IN").toUpperCase() },
         status: Number(body.status) || 200,
         durationMs: Number(body.durationMs) || 0,
         tokenReceived: body.tokenReceived,
@@ -639,8 +812,13 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
 
+  if (path === "/api/hits/prune-non-in" && request.method === "POST") {
+    const res = await pruneNonIndianHits(env);
+    return jsonResponse({ ok: true, ...res });
+  }
+
   if (path === "/api/hits/pin" && request.method === "POST") {
-    const body = (await request.json().catch(() => null)) as { portalId?: string; proxy?: ProxyNode; hitId?: string } | null;
+    const body = (await request.json().catch(() => null)) as { portalId?: string; proxy?: ProxyNode; hitId?: string; lockProxyOnly?: boolean } | null;
     if (!body?.portalId) {
       return jsonResponse({ error: "portalId is required" }, 400);
     }
@@ -652,11 +830,22 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     if (!proxy?.ip || !proxy?.port) {
       return jsonResponse({ error: "Valid proxy or hitId is required" }, 400);
     }
-    await setPinnedProxy(env, body.portalId.trim().toLowerCase(), proxy);
+    if (!isIndianProxy(proxy)) {
+      return jsonResponse({ error: "Only Indian (IN) proxies can be pinned" }, 400);
+    }
+    const targetPortalId = body.portalId.trim().toLowerCase();
+    await setPinnedProxy(env, targetPortalId, proxy);
+    if (body.lockProxyOnly) {
+      await patchKvPortal(env, targetPortalId, {
+        proxyMode: "proxy_only",
+        useProxy: true,
+        proxyCountry: "IN",
+      });
+    }
     return jsonResponse({
       ok: true,
-      portalId: body.portalId.trim().toLowerCase(),
-      pinnedProxy: `${proxy.protocol}://${proxy.ip}:${proxy.port} (${proxy.country})`,
+      portalId: targetPortalId,
+      pinnedProxy: `${proxy.protocol}://${proxy.ip}:${proxy.port} (${(proxy.country || "IN").toUpperCase()})`,
     });
   }
 

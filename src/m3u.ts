@@ -24,14 +24,20 @@ function splitTerms(raw?: string): string[] {
     .filter(Boolean);
 }
 
-function buildQuerySuffix(opts: PlaylistOptions, extra: Record<string, string> = {}): string {
+function buildQuerySuffix(opts: PlaylistOptions, portalId: string, extra: Record<string, string> = {}): string {
   const params = new URLSearchParams();
-  if (opts.portalId) params.set("portal", opts.portalId);
+  // Always pin every stream URL to its respective portal ID (prevents cross-portal mismatch in TiviMate)
+  const resolvedPortal = opts.portalId || portalId;
+  if (resolvedPortal && resolvedPortal !== "query") {
+    params.set("portal", resolvedPortal);
+  }
   if (opts.apiKey) params.set("key", opts.apiKey);
   if (opts.streamMode === "proxy") params.set("mode", "proxy");
-  if (opts.useProxy === true) params.set("proxy", "1");
+  if (opts.useProxy === true) {
+    params.set("proxy", "1");
+    params.set("proxy_country", "IN");
+  }
   if (opts.useProxy === false) params.set("proxy", "0");
-  if (opts.proxyCountry) params.set("proxy_country", opts.proxyCountry);
   if (opts.userAgent) params.set("ua", opts.userAgent);
   if (opts.queryCreds) {
     for (const [k, v] of Object.entries(opts.queryCreds)) {
@@ -216,7 +222,15 @@ export function generateM3U(input: GenerateM3UInput): string {
   }
 
   // Live TV channels
-  const suffix = buildQuerySuffix(options);
+  const effectiveOpts: PlaylistOptions =
+    portal.proxyMode === "proxy_only" && portal.preferredProxy && options.useProxy !== false
+      ? { ...options, useProxy: true, proxyCountry: "IN" }
+      : options;
+  const strictExtra: Record<string, string> =
+    portal.proxyMode === "proxy_only" && portal.preferredProxy && options.useProxy !== false
+      ? { proxy: "only", proxy_country: "IN" }
+      : {};
+  const suffix = buildQuerySuffix(effectiveOpts, portal.id, strictExtra);
   for (const ch of channels) {
     const attrs = [
       `tvg-id="${escapeAttr(ch.tvgId)}"`,
@@ -252,7 +266,7 @@ export function generateM3U(input: GenerateM3UInput): string {
     if (options.userAgent) {
       lines.push(`#EXTVLCOPT:http-user-agent=${escapeTitle(options.userAgent)}`);
     }
-    const vodSuffix = buildQuerySuffix(options, { type: "vod", cmd: item.cmd || item.id });
+    const vodSuffix = buildQuerySuffix(effectiveOpts, portal.id, { ...strictExtra, type: "vod", cmd: item.cmd || item.id });
     lines.push(`${origin}/stream/vod/${encodeURIComponent(item.id)}.mp4${vodSuffix}`);
   }
 
@@ -271,7 +285,8 @@ export function generateM3U(input: GenerateM3UInput): string {
     if (options.userAgent) {
       lines.push(`#EXTVLCOPT:http-user-agent=${escapeTitle(options.userAgent)}`);
     }
-    const epSuffix = buildQuerySuffix(options, {
+    const epSuffix = buildQuerySuffix(effectiveOpts, portal.id, {
+      ...strictExtra,
       type: "series",
       cmd: ep.cmd,
       episode: String(ep.seriesNumber),

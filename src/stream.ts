@@ -153,7 +153,7 @@ export async function proxyMediaStream(
 
   const upstream = fetchResult.response;
   const contentType = upstream.headers.get("Content-Type") || "application/octet-stream";
-  const finalUrl = upstream.url || targetUrl;
+  const finalUrl = fetchResult.finalUrl || upstream.url || targetUrl;
 
   const responseHeaders = withCors();
   responseHeaders.set("Content-Type", contentType);
