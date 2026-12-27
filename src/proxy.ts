@@ -377,6 +377,11 @@ export function createChunkedDecoderStream(): TransformStream<Uint8Array, Uint8A
         }
       }
     },
+    flush(controller) {
+      if (state !== "done") {
+        controller.error(new Error("Truncated chunked HTTP response from proxy"));
+      }
+    },
   });
 }
 
@@ -465,6 +470,11 @@ function createContentLengthStream(limit: number): TransformStream<Uint8Array, U
       } else {
         controller.enqueue(chunk);
         read += chunk.length;
+      }
+    },
+    flush(controller) {
+      if (read < limit) {
+        controller.error(new Error(`Truncated HTTP response from proxy (${read}/${limit} bytes)`));
       }
     },
   });
@@ -594,10 +604,11 @@ async function socketToHttpResponse(
   const nullBody = status === 204 || status === 304 || (status >= 100 && status < 200);
   if (nullBody) {
     reader.releaseLock();
-    await socket.close().catch(() => {});
+    void socket.close().catch(() => {});
     return new Response(null, { status, statusText, headers });
   }
 
+  const bodyReadTimeoutMs = Math.max(timeoutMs, 8000);
   let bodyStream: ReadableStream<Uint8Array> = new ReadableStream<Uint8Array>({
     start(controller) {
       if (remainder.length > 0) {
@@ -606,21 +617,21 @@ async function socketToHttpResponse(
     },
     async pull(controller) {
       try {
-        const { value, done } = await reader.read();
+        const { value, done } = await withTimeout(reader.read(), bodyReadTimeoutMs, "Proxy read body");
         if (done) {
           controller.close();
-          await socket.close().catch(() => {});
+          void socket.close().catch(() => {});
         } else if (value) {
           controller.enqueue(value);
         }
       } catch (err) {
         controller.error(err);
-        await socket.close().catch(() => {});
+        void socket.close().catch(() => {});
       }
     },
     async cancel() {
-      await reader.cancel().catch(() => {});
-      await socket.close().catch(() => {});
+      void reader.cancel().catch(() => {});
+      void socket.close().catch(() => {});
     },
   });
 
