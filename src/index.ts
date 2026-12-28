@@ -116,7 +116,7 @@ async function resolveSessionWithRetry(
 
 function isAuthFailureError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /authorization failed|access denied|HTTP\s+(401|403)|invalid token|expired/i.test(msg);
+  return /authorization failed|access denied|HTTP\s+(401|403)|invalid token|expired|non-json body:\s*$/i.test(msg);
 }
 
 async function runWithFreshSession<T>(
@@ -165,22 +165,31 @@ async function handleVodOrLiveStream(
 
   let session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, false, logger);
   let streamUrl = "";
+  let lastLinkErr = "";
   const linkOpts = { type: opts.kind, idOrCmd: opts.idOrCmd, episode: opts.episode };
   try {
     streamUrl = await createStreamLink(env, ctx, portal, session.token, proxyOpts, linkOpts, logger);
   } catch (err) {
-    logger.warn("create_link_retry_after_refresh", { error: err instanceof Error ? err.message : String(err) });
+    lastLinkErr = err instanceof Error ? err.message : String(err);
+    logger.warn("create_link_retry_after_refresh", { error: lastLinkErr });
   }
 
-  // Retry once with a fresh token if cached session expired
+  // Retry once with a fresh token if cached session expired or returned empty body/URL
   if (!streamUrl && session.cached) {
     await invalidateSession(env, portalKey);
     session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, true, logger);
-    streamUrl = await createStreamLink(env, ctx, portal, session.token, proxyOpts, linkOpts, logger);
+    try {
+      streamUrl = await createStreamLink(env, ctx, portal, session.token, proxyOpts, linkOpts, logger);
+    } catch (err) {
+      lastLinkErr = err instanceof Error ? err.message : String(err);
+    }
   }
 
   if (!streamUrl) {
-    return jsonResponse({ error: "No stream URL returned by portal" }, 502);
+    return jsonResponse(
+      { error: lastLinkErr || "No stream URL returned by portal" },
+      502
+    );
   }
 
   let parsedStreamUrl: URL;
@@ -988,7 +997,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     const dummySeries: VodItem = {
       id: seriesId,
       name: url.searchParams.get("name") || `Series ${seriesId}`,
-      cmd: "",
+      cmd: url.searchParams.get("cmd") || "",
       categoryId: "",
       groupTitle: "Series",
       logo: "",

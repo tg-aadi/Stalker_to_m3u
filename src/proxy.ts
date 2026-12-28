@@ -808,7 +808,7 @@ export async function fetchThroughProxy(
 }
 
 function shouldFallbackFromDirect(status: number): boolean {
-  return status === 403 || status === 429 || status === 502 || status === 503 || status === 520 || status === 521 || status === 522 || status === 524;
+  return status === 403 || status === 502 || status === 503 || status === 520 || status === 521 || status === 522 || status === 524;
 }
 
 /**

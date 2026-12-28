@@ -958,7 +958,7 @@ export async function getVodList(
   const category = opts.category || "*";
   const search = (opts.search || "").trim();
   const ttl = parseIntEnv(env.VOD_CACHE_TTL, 1800, 60);
-  const cacheKey = `${portalCachePrefix(portalKey)}${opts.type}:v2:list:${category}:p${page}:${search.toLowerCase()}`;
+  const cacheKey = `${portalCachePrefix(portalKey)}${opts.type}:v3:list:${category}:p${page}:${search.toLowerCase()}`;
 
   const mapRawItem = (
     item: Record<string, unknown>,
@@ -1034,11 +1034,17 @@ export async function getVodList(
         } else {
           // Portals like Fusion (gk) and Ditto return 100% TV Series on page 1 of sortby=added;
           // jump to the first real movie category for this portal.
-          const movieCat = categories.find(
-            (c) =>
-              String(c.id) !== "*" &&
-              !/series|show|serial|episode|upcoming|trailer/i.test(String(c.title || ""))
-          );
+          const movieCat =
+            categories.find(
+              (c) =>
+                String(c.id) !== "*" &&
+                !/series|show|serial|episode|upcoming|trailer|\bcam\b|hdts/i.test(String(c.title || ""))
+            ) ||
+            categories.find(
+              (c) =>
+                String(c.id) !== "*" &&
+                !/series|show|serial|episode|upcoming|trailer/i.test(String(c.title || ""))
+            );
           if (movieCat) {
             try {
               const mcApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
@@ -1295,7 +1301,7 @@ export async function createStreamLink(
     const extra = attempt.type === "itv" || attempt.minimal ? "" : "&forced_storage=0&disable_ad=0&download=0";
     const query = `type=${attempt.type}&action=create_link&cmd=${encodeURIComponent(attempt.cmd)}${epParam}${extra}&JsHttpRequest=1-xml`;
     try {
-      const api = await stalkerGetJson<{ cmd?: string }>(
+      const api = await stalkerGetJson<{ cmd?: string; url?: string; link?: string; stream?: string }>(
         env,
         ctx,
         portal,
@@ -1304,7 +1310,8 @@ export async function createStreamLink(
         proxyOpts,
         logger
       );
-      const raw = (api.data.js?.cmd || "").trim();
+      const jsObj = (api.data.js && typeof api.data.js === "object") ? api.data.js : {};
+      const raw = String(jsObj.cmd || jsObj.url || jsObj.link || jsObj.stream || "").trim();
       if (raw) {
         const resolved = resolveReturnedStreamUrl(portal, raw);
         // Only accept valid http(s) URLs; skip malformed portal replies like "?token=..." so fallback attempts can run
@@ -1316,6 +1323,13 @@ export async function createStreamLink(
           cmd: attempt.cmd,
           episode: attempt.episode,
           raw: raw.slice(0, 80),
+        });
+      } else {
+        logger?.warn("create_link_empty_response", {
+          type: attempt.type,
+          cmd: attempt.cmd,
+          episode: attempt.episode,
+          jsKeys: Object.keys(jsObj).slice(0, 8).join(","),
         });
       }
     } catch (err) {

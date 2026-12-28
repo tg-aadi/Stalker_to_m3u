@@ -1067,6 +1067,12 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         $(prefix + "PagePill").textContent = "Page " + (data.page || 1) + " / " + Math.max(1, Math.ceil((data.totalItems || 0) / 14));
 
         const catSel = $(prefix + "Category");
+        const activePortalKey = state.portalId || "__default__";
+        if (catSel.getAttribute("data-portal") !== activePortalKey) {
+          catSel.innerHTML = '<option value="*">All Categories</option>';
+          catSel.value = "*";
+          catSel.setAttribute("data-portal", activePortalKey);
+        }
         if (catSel.options.length <= 1 && Array.isArray(data.categories)) {
           data.categories.forEach((c) => {
             const opt = document.createElement("option");
@@ -1110,7 +1116,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             '</div>' +
             '<div class="item-actions">' +
               (type === "series"
-                ? '<button class="btn-sm btn-primary" data-episodes="' + escapeHtml(item.id) + '" data-title="' + escapeHtml(item.name) + '">Episodes</button>'
+                ? '<button class="btn-sm btn-primary" data-episodes="' + escapeHtml(item.id) + '" data-title="' + escapeHtml(item.name) + '" data-cmd="' + escapeHtml(item.cmd || "") + '">Episodes</button>'
                 : '<button class="btn-sm btn-primary" data-copy="' + escapeHtml(streamUrl) + '">Copy URL</button><a class="btn btn-sm" href="' + escapeHtml(streamUrl) + '" target="_blank" rel="noopener">Open</a>') +
             '</div>';
           const img = card.querySelector("img");
@@ -1190,10 +1196,10 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       }
     }
 
-    async function showEpisodes(seriesId, title) {
+    async function showEpisodes(seriesId, title, cmd = "") {
       openModal("Episodes • " + title, '<div class="empty">Loading seasons & episodes...</div>');
       try {
-        const data = await apiFetch("/api/series/episodes", { id: seriesId });
+        const data = await apiFetch("/api/series/episodes", { id: seriesId, name: title, cmd });
         const eps = data.episodes || [];
         if (eps.length === 0) {
           $("modalBody").innerHTML = '<div class="empty">No episodes found for this series.</div>';
@@ -1202,10 +1208,11 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         $("modalBody").innerHTML = eps.map((ep) => {
           const u = new URL("/stream/series/" + encodeURIComponent(ep.id) + ".mp4", window.location.origin);
           u.searchParams.set("type", "series");
-          u.searchParams.set("cmd", ep.cmd);
+          u.searchParams.set("cmd", ep.cmd || cmd);
           u.searchParams.set("episode", String(ep.seriesNumber));
           if (state.portalId) u.searchParams.set("portal", state.portalId);
           if (state.apiKey) u.searchParams.set("key", state.apiKey);
+          if ($("bStreamMode").value === "proxy") u.searchParams.set("mode", "proxy");
           return '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(148,163,184,0.14);">' +
             '<span>' + escapeHtml(ep.name) + '</span>' +
             '<div style="display:flex;gap:6px;">' +
@@ -1709,7 +1716,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       }
       const epBtn = e.target.closest("[data-episodes]");
       if (epBtn) {
-        showEpisodes(epBtn.getAttribute("data-episodes"), epBtn.getAttribute("data-title"));
+        showEpisodes(epBtn.getAttribute("data-episodes"), epBtn.getAttribute("data-title"), epBtn.getAttribute("data-cmd") || "");
         return;
       }
       const pinBtn = e.target.closest("[data-pin-hit]");
