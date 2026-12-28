@@ -7,6 +7,7 @@ import { filterAndSortChannels, generateM3U } from "../src/m3u";
 import {
   buildGeonodeUrl,
   createChunkedDecoderStream,
+  isUsablePoolProxy,
   normalizeGeonodeProxies,
   parseHttpResponseHead,
   parseTextProxyList,
@@ -313,6 +314,25 @@ describe("Geonode proxy helpers & HTTP tunnel parsers", () => {
     );
     expect(proxiflyOpts.source).toBe("proxifly");
     expect(proxiflyOpts.extraUrls?.[0]).toContain("proxifly/free-proxy-list");
+
+    expect(isUsablePoolProxy({ country: "IN", port: 8080 })).toBe(true);
+    expect(isUsablePoolProxy({ country: "IN", port: 1080 })).toBe(true);
+    expect(isUsablePoolProxy({ country: "IN", port: 80 })).toBe(false);
+    expect(isUsablePoolProxy({ country: "US", port: 8080 })).toBe(false);
+
+    const pinnedPortal: PortalConfig = {
+      ...samplePortal,
+      proxyMode: "proxy_only",
+      preferredProxy: allIn[0],
+    };
+    const pinnedOpts = resolveProxyOptions(
+      baseEnv,
+      new URL("https://example.com/api/status?proxy=1"),
+      pinnedPortal
+    );
+    expect(pinnedOpts.mode).toBe("proxy_only");
+    expect(pinnedOpts.strictPinned).toBe(true);
+    expect(pinnedOpts.fallbackDirect).toBe(false);
   });
 });
 

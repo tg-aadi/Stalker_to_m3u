@@ -211,14 +211,14 @@ export async function getProxyPool(
   if (sourceMode === "all" || sourceMode === "proxifly") activeSources.push(...extraUrls);
 
   const primarySourceUrl = activeSources[0] || geonodeUrl;
-  const cacheKey = `proxies:v3:${sourceMode}:${options.protocol || "any"}:${enforcedCountry}:${options.minUptime}`;
+  const cacheKey = `proxies:v4:${sourceMode}:${options.protocol || "any"}:${enforcedCountry}:${options.minUptime}`;
 
   if (!forceRefresh) {
     const cached = await cacheGetJson<ProxyNode[]>(env, cacheKey);
     if (cached && cached.length > 0) {
-      const onlyIn = cached.filter((n) => (n.country || "").toUpperCase() === "IN");
-      if (onlyIn.length > 0) {
-        return { proxies: onlyIn, cached: true, sourceUrl: primarySourceUrl, sources: activeSources };
+      const usableIn = cached.filter((n) => isUsablePoolProxy(n));
+      if (usableIn.length > 0) {
+        return { proxies: usableIn, cached: true, sourceUrl: primarySourceUrl, sources: activeSources };
       }
     }
   }
@@ -238,10 +238,10 @@ export async function getProxyPool(
       if (resp.ok) {
         const data = (await resp.json()) as GeonodeResponse;
         let nodes = normalizeGeonodeProxies(data.data ?? [], options.protocol, options.minUptime)
-          .filter((n) => n.country === "IN");
+          .filter((n) => isUsablePoolProxy(n));
         if (nodes.length === 0 && options.minUptime > 0) {
           nodes = normalizeGeonodeProxies(data.data ?? [], options.protocol, 0)
-            .filter((n) => n.country === "IN");
+            .filter((n) => isUsablePoolProxy(n));
         }
         nodes.forEach((n) => { n.source = "geonode"; });
         fetchedLists.push(nodes);
@@ -269,7 +269,7 @@ export async function getProxyPool(
             sourceLabel: "proxifly",
             preferredProtocol: options.protocol,
             countryFilter: enforcedCountry,
-          }).filter((n) => n.country === "IN");
+          }).filter((n) => isUsablePoolProxy(n));
           fetchedLists.push(nodes);
         }
       } catch (err) {
@@ -288,8 +288,7 @@ export async function getProxyPool(
   for (let i = 0; i < maxLen; i++) {
     for (const list of fetchedLists) {
       const node = list[i];
-      if (!node) continue;
-      if ((node.country || "").toUpperCase() !== "IN") continue;
+      if (!node || !isUsablePoolProxy(node)) continue;
       const key = `${node.protocol}://${node.ip}:${node.port}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -307,6 +306,14 @@ export async function getProxyPool(
   }
 
   return { proxies, cached: false, sourceUrl: primarySourceUrl, sources: activeSources };
+}
+
+/**
+ * Excludes non-Indian entries and port-80 web servers (which Cloudflare Workers TCP sockets
+ * frequently block or receive fake 404/403 responses from).
+ */
+export function isUsablePoolProxy(node: Pick<ProxyNode, "country" | "port">): boolean {
+  return (node.country || "").toUpperCase() === "IN" && node.port !== 80;
 }
 
 /**
@@ -608,7 +615,7 @@ async function socketToHttpResponse(
     return new Response(null, { status, statusText, headers });
   }
 
-  const bodyReadTimeoutMs = Math.max(timeoutMs, 8000);
+  const bodyReadTimeoutMs = Math.max(timeoutMs, 20000);
   let bodyStream: ReadableStream<Uint8Array> = new ReadableStream<Uint8Array>({
     start(controller) {
       if (remainder.length > 0) {
@@ -869,8 +876,8 @@ export async function proxyFetch(
     addCandidate(options.preferredProxy);
   }
 
-  // When strictPinned is set in proxy_only mode, use ONLY the portal's pinned IN proxy (and/or customProxy)
-  const skipPoolFallback = effectiveMode === "proxy_only" && Boolean(options.strictPinned) && candidates.length > 0;
+  // In proxy_only mode, NEVER rotate to random pool proxies if a pinned/custom proxy is configured (avoids IP-bound token mismatch)
+  const skipPoolFallback = effectiveMode === "proxy_only" && candidates.length > 0;
   if (!skipPoolFallback && candidates.length < Math.max(options.maxAttempts, 2)) {
     try {
       const pool = await getProxyPool(env, ctx, { ...options, country: "IN" }, false, logger);

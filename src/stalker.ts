@@ -142,6 +142,15 @@ async function stalkerGetJson<T>(
     : { headers: baseHeaders };
 
   let res = await proxyFetch(env, ctx, url, init, proxyOpts, logger);
+  for (let retry = 0; retry < 2 && res.response.status === 429; retry++) {
+    const retryAfterSec = Number.parseInt(res.response.headers.get("Retry-After") || "", 10);
+    const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+      ? Math.min(2000, retryAfterSec * 1000)
+      : 450 * (retry + 1) + Math.floor(Math.random() * 200);
+    logger?.warn("stalker_429_backoff_retrying", { apiPath, retry: retry + 1, delayMs });
+    await new Promise((r) => setTimeout(r, delayMs));
+    res = await proxyFetch(env, ctx, url, init, proxyOpts, logger);
+  }
   if (!res.response.ok) {
     throw new Error(`Stalker API HTTP ${res.response.status} ${res.response.statusText}`);
   }
@@ -355,6 +364,7 @@ export async function createFreshSession(
   let hs1: Awaited<ReturnType<typeof stalkerGetJson<{ token?: string }>>> | null = null;
   let activeApiPath = pathCandidates[0];
   let lastError = "Portal handshake did not return an initial token";
+  let lastTransportError = "";
 
   for (const candidate of pathCandidates) {
     let stopPath = false;
@@ -382,17 +392,21 @@ export async function createFreshSession(
         }
         lastError = `Portal handshake returned empty token on ${candidate}`;
       } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-        logger?.warn("handshake_path_attempt_failed", { apiPath: candidate, error: lastError });
+        const msg = err instanceof Error ? err.message : String(err);
+        lastError = msg;
+        if (/timed out|all in proxy|cannot connect|truncated|connection closed|socks/i.test(msg)) {
+          lastTransportError = msg;
+        }
+        logger?.warn("handshake_path_attempt_failed", { apiPath: candidate, error: msg });
         // Move straight to next path on 404/405
-        if (/HTTP\s+(404|405)/i.test(lastError)) break;
+        if (/HTTP\s+(404|405)/i.test(msg)) break;
       }
     }
     if (stopPath && hs1) break;
   }
 
   if (!hs1 || !hs1.data.js?.token) {
-    throw new Error(lastError);
+    throw new Error(lastTransportError || lastError);
   }
   const initialToken = hs1.data.js.token;
 

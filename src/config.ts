@@ -416,10 +416,15 @@ export function resolveProxyOptions(
   } else if (portal?.useProxy === true || envEnabled) {
     mode = preferredProxy || customProxy ? "proxy_only" : "proxy_first";
     enabled = true;
+    strictPinned = Boolean(preferredProxy || customProxy);
   } else {
     // Default: fast direct connection first, automatic fallback to customProxy / pinned IN proxy / IN pool
     mode = "direct_first";
     enabled = Boolean(customProxy || preferredProxy);
+  }
+
+  if (mode === "proxy_only" && (preferredProxy || customProxy)) {
+    strictPinned = true;
   }
 
   const qProto = url.searchParams.get("proxy_protocol")?.trim().toLowerCase();
