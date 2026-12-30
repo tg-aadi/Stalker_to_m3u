@@ -40,6 +40,12 @@ import {
   probePortalViaProxy,
 } from "./stalker";
 import { CORS_HEADERS, isAllowedUpstreamUrl, proxyMediaStream, withCors } from "./stream";
+import {
+  handleXtreamGetM3u,
+  handleXtreamPlayerApi,
+  lookupXtreamCmd,
+  resolveXtreamCredentials,
+} from "./xtream";
 import type {
   AppEnv,
   PlaylistOptions,
@@ -274,6 +280,60 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
   if (path === "/info.m3u8") {
     return new Response("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ENDLIST\n", {
       headers: withCors({ "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8" }),
+    });
+  }
+
+  // Xtream Codes compatible endpoints (uses username=portalId, password=API_KEY)
+  if (path === "/player_api.php") {
+    return handleXtreamPlayerApi(request, env, ctx, url, getPortalCacheKey, logger);
+  }
+  if (path === "/get.php") {
+    return handleXtreamGetM3u(request, env, ctx, url, getPortalCacheKey, logger);
+  }
+  const xtreamStreamMatch = path.match(/^\/(live|movie|series)\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.(ts|m3u8|mp4|mkv|avi))?$/i);
+  if (xtreamStreamMatch) {
+    const xtType = xtreamStreamMatch[1].toLowerCase() as "live" | "movie" | "series";
+    const xtUser = decodeURIComponent(xtreamStreamMatch[2]);
+    const xtPass = decodeURIComponent(xtreamStreamMatch[3]);
+    const xtId = decodeURIComponent(xtreamStreamMatch[4]);
+    const auth = await resolveXtreamCredentials(env, xtUser, xtPass);
+    if (!auth.ok) {
+      return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+    if (!auth.portal) {
+      return jsonResponse({ error: "No Stalker-Portal configured" }, 400);
+    }
+    const xtPortalKey = await getPortalCacheKey(auth.portal);
+    if (xtType === "live") {
+      const mapped = await lookupXtreamCmd(env, xtPortalKey, "live", xtId);
+      return handleVodOrLiveStream(request, env, ctx, url, auth.portal, xtPortalKey, logger, {
+        kind: "itv",
+        idOrCmd: mapped || xtId,
+      });
+    }
+    if (xtType === "movie") {
+      const mapped = await lookupXtreamCmd(env, xtPortalKey, "vod", xtId);
+      return handleVodOrLiveStream(request, env, ctx, url, auth.portal, xtPortalKey, logger, {
+        kind: "vod",
+        idOrCmd: mapped || xtId,
+      });
+    }
+    const rawEp = await lookupXtreamCmd(env, xtPortalKey, "ep", xtId);
+    let epCmd = xtId;
+    let epNum: number | undefined = undefined;
+    if (rawEp) {
+      try {
+        const parsed = JSON.parse(rawEp) as { cmd?: string; episode?: number };
+        if (parsed.cmd) epCmd = parsed.cmd;
+        if (parsed.episode) epNum = parsed.episode;
+      } catch {
+        epCmd = rawEp;
+      }
+    }
+    return handleVodOrLiveStream(request, env, ctx, url, auth.portal, xtPortalKey, logger, {
+      kind: "series",
+      idOrCmd: epCmd,
+      episode: epNum,
     });
   }
 
@@ -981,6 +1041,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
             type: kind,
             category: url.searchParams.get("category") || "*",
             page: Number.parseInt(url.searchParams.get("page") || "1", 10) || 1,
+            pages: Number.parseInt(url.searchParams.get("pages") || "1", 10) || 1,
             search: url.searchParams.get("search") || "",
             bypass: forceRefresh,
           },
@@ -1033,14 +1094,16 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     return jsonResponse({ channelId: chId, count: programs.length, programs });
   }
 
-  // M3U playlist routes: /playlist.m3u8, /vod.m3u8, /series.m3u8, /all.m3u8
-  if (path === "/playlist.m3u8" || path === "/vod.m3u8" || path === "/series.m3u8" || path === "/all.m3u8") {
+  // M3U playlist routes: /playlist.m3u8(.m3u), /vod.m3u8(.m3u), /series.m3u8(.m3u), /all.m3u8(.m3u)
+  const playlistMatch = path.match(/^\/(playlist|vod|series|all)\.m3u8?$/i);
+  if (playlistMatch) {
+    const routeKind = playlistMatch[1].toLowerCase();
     const type: PlaylistOptions["type"] =
-      path === "/vod.m3u8"
+      routeKind === "vod"
         ? "vod"
-        : path === "/series.m3u8"
+        : routeKind === "series"
           ? "series"
-          : path === "/all.m3u8"
+          : routeKind === "all"
             ? "all"
             : "live";
 
@@ -1068,44 +1131,62 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
         }
 
         if (type === "vod" || type === "all") {
+          const hasExplicitPage = url.searchParams.has("page");
           const vodPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
-          const vodRes = await getVodList(
-            env,
-            ctx,
-            portal,
-            portalKey,
-            s.token,
-            proxyOpts,
-            { type: "vod", category: url.searchParams.get("category") || "*", page: vodPage, search: options.search || "", bypass: forceRefresh },
-            logger
-          );
-          vodItems = vodRes.items;
-          cached = vodRes.cached;
+          const vodPages = Number.parseInt(url.searchParams.get("pages") || (hasExplicitPage ? "1" : "15"), 10) || 1;
+          try {
+            const vodRes = await getVodList(
+              env,
+              ctx,
+              portal,
+              portalKey,
+              s.token,
+              proxyOpts,
+              {
+                type: "vod",
+                category: url.searchParams.get("category") || "*",
+                page: vodPage,
+                pages: type === "all" ? Math.min(5, vodPages) : vodPages,
+                search: options.search || "",
+                bypass: forceRefresh,
+              },
+              logger
+            );
+            vodItems = vodRes.items;
+            if (type === "vod") cached = vodRes.cached;
+          } catch (err) {
+            if (type === "vod") throw err;
+            logger.warn("all_playlist_vod_failed", { error: err instanceof Error ? err.message : String(err) });
+          }
         }
 
         if (type === "series" || type === "all") {
           const seriesPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
-          const seriesRes = await getVodList(
-            env,
-            ctx,
-            portal,
-            portalKey,
-            s.token,
-            proxyOpts,
-            { type: "series", category: url.searchParams.get("category") || "*", page: seriesPage, search: options.search || "", bypass: forceRefresh },
-            logger
-          );
-          const maxExpand = type === "series" ? 5 : 2;
-          const expanded: SeriesEpisode[] = [];
-          for (const item of seriesRes.items.slice(0, maxExpand)) {
-            try {
-              const eps = await getSeriesEpisodes(env, ctx, portal, s.token, proxyOpts, item, logger);
-              expanded.push(...eps);
-            } catch (err) {
-              logger.warn("series_expand_failed", { seriesId: item.id, error: err instanceof Error ? err.message : String(err) });
-            }
+          try {
+            const seriesRes = await getVodList(
+              env,
+              ctx,
+              portal,
+              portalKey,
+              s.token,
+              proxyOpts,
+              { type: "series", category: url.searchParams.get("category") || "*", page: seriesPage, search: options.search || "", bypass: forceRefresh },
+              logger
+            );
+            const maxExpand = type === "series" ? 5 : 2;
+            const expandedGroups = await Promise.all(
+              seriesRes.items.slice(0, maxExpand).map((item) =>
+                getSeriesEpisodes(env, ctx, portal, s.token, proxyOpts, item, logger).catch((err) => {
+                  logger.warn("series_expand_failed", { seriesId: item.id, error: err instanceof Error ? err.message : String(err) });
+                  return [] as SeriesEpisode[];
+                })
+              )
+            );
+            episodes = expandedGroups.flat();
+          } catch (err) {
+            if (type === "series") throw err;
+            logger.warn("all_playlist_series_failed", { error: err instanceof Error ? err.message : String(err) });
           }
-          episodes = expanded;
         }
 
         return { channels, vodItems, episodes, cached };

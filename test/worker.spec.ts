@@ -545,4 +545,19 @@ describe("Workers runtime KV & HTTP endpoints", () => {
     const listData = (await listResp.json()) as { portals: Array<{ id: string }> };
     expect(listData.portals.some((p) => p.id === "test-portal")).toBe(false);
   });
+
+  it("exposes Xtream Codes player_api.php and dashboard Watch player + Xtream card", async () => {
+    const dashResp = await exports.default.fetch("https://example.com/");
+    const html = await dashResp.text();
+    expect(html).toContain("Xtream Codes Login");
+    expect(html).toContain("playInBrowser");
+
+    const xtResp = await exports.default.fetch("https://example.com/player_api.php?username=default&password=any");
+    expect(xtResp.status).toBe(400);
+    const xtJson = (await xtResp.json()) as { error: string };
+    expect(xtJson.error).toContain("No Stalker-Portal configured");
+
+    const m3uAliasResp = await exports.default.fetch("https://example.com/vod.m3u");
+    expect(m3uAliasResp.status).toBe(400);
+  });
 });

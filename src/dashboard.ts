@@ -668,8 +668,16 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         <a id="downloadUrlBtn" class="btn" download="playlist.m3u8">Download</a>
       </div>
       <p style="font-size:0.78rem;color:var(--muted);margin-top:10px;">
-        <strong>TiviMate tip:</strong> <code>/playlist.m3u8</code> only includes Live TV. To fetch Movies &amp; Shows in M3U mode, add <code>/vod.m3u8</code>, <code>/series.m3u8</code>, or <code>/all.m3u8</code> as separate playlists.
+        <strong>OTT Navigator / TiviMate tip:</strong> For best reliability with <strong>Live TV + VOD + Series</strong>, use <strong>Xtream Codes</strong> login below (instead of M3U), or add <code>/vod.m3u8</code> &amp; <code>/series.m3u8</code> as separate M3U playlists.
       </p>
+      <div style="margin-top:12px;padding:12px 14px;border-radius:12px;background:rgba(3,7,18,0.65);border:1px solid var(--border);display:grid;gap:8px;">
+        <div style="font-size:0.78rem;font-weight:700;color:var(--cyan);font-family:var(--mono);">📡 Xtream Codes Login (OTT Navigator / TiviMate / IPTV Smarters / Televizo)</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;font-family:var(--mono);font-size:0.76rem;">
+          <div>Server URL: <code id="xtreamServer"></code> <button type="button" class="btn-sm" id="copyXtreamServer">Copy</button></div>
+          <div>Username: <code id="xtreamUser">default</code> <button type="button" class="btn-sm" id="copyXtreamUser">Copy</button></div>
+          <div>Password: <code id="xtreamPass">any</code> <button type="button" class="btn-sm" id="copyXtreamPass">Copy</button></div>
+        </div>
+      </div>
     </section>
 
     <!-- Explorer Tabs -->
@@ -917,6 +925,10 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       $("openUrlBtn").href = finalUrl;
       $("downloadUrlBtn").href = finalUrl;
       $("downloadUrlBtn").download = type + ".m3u8";
+
+      $("xtreamServer").textContent = window.location.origin;
+      $("xtreamUser").textContent = state.portalId || "default";
+      $("xtreamPass").textContent = state.apiKey || "any";
     }
 
     async function loadPortals() {
@@ -1034,7 +1046,8 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             '</div>' +
           '</div>' +
           '<div class="item-actions">' +
-            '<button class="btn-sm btn-primary" data-copy="' + escapeHtml(url) + '">Copy URL</button>' +
+            '<button class="btn-sm btn-primary" data-play="' + escapeHtml(url) + '" data-play-title="' + escapeHtml(ch.name) + '" data-play-live="1">▶ Watch</button>' +
+            '<button class="btn-sm" data-copy="' + escapeHtml(url) + '">Copy</button>' +
             '<a class="btn btn-sm" href="' + escapeHtml(url) + '" target="_blank" rel="noopener">Open</a>' +
             '<button class="btn-sm" data-epg="' + escapeHtml(ch.id) + '" data-epg-name="' + escapeHtml(ch.name) + '">EPG</button>' +
           '</div>';
@@ -1117,7 +1130,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             '<div class="item-actions">' +
               (type === "series"
                 ? '<button class="btn-sm btn-primary" data-episodes="' + escapeHtml(item.id) + '" data-title="' + escapeHtml(item.name) + '" data-cmd="' + escapeHtml(item.cmd || "") + '">Episodes</button>'
-                : '<button class="btn-sm btn-primary" data-copy="' + escapeHtml(streamUrl) + '">Copy URL</button><a class="btn btn-sm" href="' + escapeHtml(streamUrl) + '" target="_blank" rel="noopener">Open</a>') +
+                : '<button class="btn-sm btn-primary" data-play="' + escapeHtml(streamUrl) + '" data-play-title="' + escapeHtml(item.name) + '">▶ Watch</button><button class="btn-sm" data-copy="' + escapeHtml(streamUrl) + '">Copy</button><a class="btn btn-sm" href="' + escapeHtml(streamUrl) + '" target="_blank" rel="noopener">Open</a>') +
             '</div>';
           const img = card.querySelector("img");
           img.onerror = () => { img.onerror = null; img.src = fallbackIcon(item.name); };
@@ -1165,6 +1178,8 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       }
     }
 
+    let activeHls = null;
+
     function openModal(title, html) {
       $("modalTitle").textContent = title;
       $("modalBody").innerHTML = html;
@@ -1172,7 +1187,74 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
     }
 
     function closeModal() {
+      if (activeHls) {
+        try { activeHls.destroy(); } catch {}
+        activeHls = null;
+      }
+      const vid = $("modalBody").querySelector("video");
+      if (vid) {
+        try { vid.pause(); vid.removeAttribute("src"); vid.load(); } catch {}
+      }
       $("modalBackdrop").classList.remove("open");
+    }
+
+    async function loadHlsJs() {
+      if (window.Hls) return window.Hls;
+      await new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js";
+        s.onload = resolve;
+        s.onerror = () => reject(new Error("Failed to load hls.js"));
+        document.head.appendChild(s);
+      });
+      return window.Hls;
+    }
+
+    async function playInBrowser(rawUrl, title, isLive) {
+      const u = new URL(rawUrl, window.location.origin);
+      u.searchParams.set("mode", "proxy");
+      const playUrl = u.toString();
+      openModal(
+        "▶ " + (title || "Player"),
+        '<video id="nexusVideo" controls autoplay playsinline style="width:100%;max-height:65vh;border-radius:10px;background:#000;"></video>' +
+        '<div id="playerStatus" style="margin-top:8px;font-family:var(--mono);font-size:0.75rem;color:var(--muted);">Connecting via Worker stream proxy...</div>'
+      );
+      const video = $("nexusVideo");
+      const statusEl = $("playerStatus");
+      try {
+        if (isLive || playUrl.includes(".m3u8")) {
+          if (video.canPlayType("application/vnd.apple.mpegurl")) {
+            video.src = playUrl;
+            await video.play().catch(() => {});
+            statusEl.textContent = "Playing natively (HLS)";
+            return;
+          }
+          const Hls = await loadHlsJs();
+          if (Hls && Hls.isSupported()) {
+            activeHls = new Hls({ enableWorker: true });
+            activeHls.loadSource(playUrl);
+            activeHls.attachMedia(video);
+            activeHls.on(Hls.Events.MANIFEST_PARSED, () => {
+              statusEl.textContent = "Playing via hls.js (CORS proxy)";
+              video.play().catch(() => {});
+            });
+            activeHls.on(Hls.Events.ERROR, (_ev, data) => {
+              if (data?.fatal) {
+                statusEl.textContent = "HLS error (" + (data.details || data.type) + ") — try VLC / OTT Navigator or toggle Stream Mode.";
+              }
+            });
+            return;
+          }
+        }
+        video.src = playUrl;
+        video.onerror = () => {
+          statusEl.textContent = "Browser codec/stream error — copy URL and open in VLC or OTT Navigator.";
+        };
+        await video.play().catch(() => {});
+        statusEl.textContent = "Playing direct MP4/MKV via Worker proxy";
+      } catch (err) {
+        statusEl.textContent = "Player error: " + (err?.message || err);
+      }
     }
 
     async function showEpg(channelId, name) {
@@ -1216,7 +1298,8 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           return '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(148,163,184,0.14);">' +
             '<span>' + escapeHtml(ep.name) + '</span>' +
             '<div style="display:flex;gap:6px;">' +
-              '<button class="btn-sm btn-primary" data-copy="' + escapeHtml(u.toString()) + '">Copy</button>' +
+              '<button class="btn-sm btn-primary" data-play="' + escapeHtml(u.toString()) + '" data-play-title="' + escapeHtml(ep.name) + '">▶ Watch</button>' +
+              '<button class="btn-sm" data-copy="' + escapeHtml(u.toString()) + '">Copy</button>' +
               '<a class="btn btn-sm" href="' + escapeHtml(u.toString()) + '" target="_blank" rel="noopener">Open</a>' +
             '</div></div>';
         }).join("");
@@ -1793,6 +1876,14 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         }
         return;
       }
+      const playBtn = e.target.closest("[data-play]");
+      if (playBtn) {
+        const playUrl = playBtn.getAttribute("data-play");
+        const playTitle = playBtn.getAttribute("data-play-title") || "Stream";
+        const isLive = playBtn.getAttribute("data-play-live") === "1";
+        if (playUrl) playInBrowser(playUrl, playTitle, isLive);
+        return;
+      }
       const testBtn = e.target.closest("[data-test-proxy]");
       if (testBtn) {
         const hp = testBtn.getAttribute("data-test-proxy").split(":");
@@ -1834,6 +1925,18 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
     $("copyUrlBtn").addEventListener("click", async () => {
       await navigator.clipboard.writeText($("generatedUrl").value);
       toast("Playlist URL copied!");
+    });
+    $("copyXtreamServer").addEventListener("click", async () => {
+      await navigator.clipboard.writeText($("xtreamServer").textContent);
+      toast("Xtream Server URL copied!");
+    });
+    $("copyXtreamUser").addEventListener("click", async () => {
+      await navigator.clipboard.writeText($("xtreamUser").textContent);
+      toast("Xtream Username copied!");
+    });
+    $("copyXtreamPass").addEventListener("click", async () => {
+      await navigator.clipboard.writeText($("xtreamPass").textContent);
+      toast("Xtream Password copied!");
     });
 
     $("portalSelect").addEventListener("change", () => {

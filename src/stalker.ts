@@ -951,14 +951,15 @@ export async function getVodList(
   portalKey: string,
   token: string,
   proxyOpts: ProxyFetchOptions,
-  opts: { type: "vod" | "series"; category?: string; page?: number; search?: string; bypass?: boolean },
+  opts: { type: "vod" | "series"; category?: string; page?: number; pages?: number; search?: string; bypass?: boolean },
   logger?: RequestLogger
 ): Promise<{ items: VodItem[]; categories: VodCategory[]; totalItems: number; page: number; cached: boolean }> {
   const page = Math.max(1, opts.page ?? 1);
+  const pages = Math.min(25, Math.max(1, opts.pages ?? 1));
   const category = opts.category || "*";
   const search = (opts.search || "").trim();
   const ttl = parseIntEnv(env.VOD_CACHE_TTL, 1800, 60);
-  const cacheKey = `${portalCachePrefix(portalKey)}${opts.type}:v3:list:${category}:p${page}:${search.toLowerCase()}`;
+  const cacheKey = `${portalCachePrefix(portalKey)}${opts.type}:v5:list:${category}:p${page}x${pages}:${search.toLowerCase()}`;
 
   const mapRawItem = (
     item: Record<string, unknown>,
@@ -996,6 +997,98 @@ export async function getVodList(
     };
   };
 
+  const fetchOrderedPage = async (
+    reqType: "vod" | "series",
+    reqCat: string,
+    reqPage: number,
+    reqSearch: string
+  ): Promise<{ raw: Array<Record<string, unknown>>; total: number }> => {
+    const searchPart = reqSearch ? `&search=${encodeURIComponent(reqSearch)}` : "";
+    const queries = [
+      `type=${reqType}&action=get_ordered_list&category=${encodeURIComponent(reqCat)}&p=${reqPage}&search=${encodeURIComponent(reqSearch)}&sortby=added&JsHttpRequest=1-xml`,
+    ];
+    if (reqPage === 1 && !reqSearch && reqCat === "*") {
+      queries.push(
+        `type=${reqType}&action=get_ordered_list&category=0&movie_id=0&season_id=0&episode_id=0&p=${reqPage}&sortby=added&JsHttpRequest=1-xml`,
+        `type=${reqType}&action=get_ordered_list&genre=*&fav=0&hd=0&not_ended=0&p=${reqPage}${searchPart}&JsHttpRequest=1-xml`
+      );
+    } else if (!reqSearch) {
+      queries.push(
+        `type=${reqType}&action=get_ordered_list&category=${encodeURIComponent(reqCat)}&movie_id=0&season_id=0&episode_id=0&p=${reqPage}&JsHttpRequest=1-xml`
+      );
+    }
+
+    let lastErr: unknown = null;
+    for (const q of queries) {
+      try {
+        const resApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
+          env,
+          ctx,
+          portal,
+          q,
+          token,
+          proxyOpts,
+          logger
+        );
+        const raw = Array.isArray(resApi.data.js?.data)
+          ? resApi.data.js!.data
+          : Array.isArray(resApi.data.js)
+            ? (resApi.data.js as unknown as Array<Record<string, unknown>>)
+            : [];
+        const total = Number(resApi.data.js?.total_items ?? raw.length) || raw.length;
+        if (raw.length > 0) {
+          return { raw, total };
+        }
+      } catch (err) {
+        lastErr = err;
+        logger?.warn("vod_ordered_list_attempt_failed", {
+          type: reqType,
+          category: reqCat,
+          page: reqPage,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (lastErr) throw lastErr;
+    return { raw: [], total: 0 };
+  };
+
+  const fetchOrderedPages = async (
+    reqType: "vod" | "series",
+    reqCat: string,
+    startPage: number,
+    numPages: number,
+    reqSearch: string
+  ): Promise<{ raw: Array<Record<string, unknown>>; total: number }> => {
+    const first = await fetchOrderedPage(reqType, reqCat, startPage, reqSearch);
+    const raw = [...first.raw];
+    const total = first.total;
+    if (numPages <= 1 || raw.length === 0) {
+      return { raw, total };
+    }
+    const maxExtra = total > raw.length ? Math.min(numPages - 1, Math.ceil(total / raw.length) - 1) : numPages - 1;
+    if (maxExtra <= 0) {
+      return { raw, total };
+    }
+    const extraPageNums = Array.from({ length: maxExtra }, (_, i) => startPage + i + 1);
+    const extraResults = await Promise.all(
+      extraPageNums.map((p) =>
+        fetchOrderedPage(reqType, reqCat, p, reqSearch).catch(() => ({ raw: [] as Array<Record<string, unknown>>, total: 0 }))
+      )
+    );
+    const seenIds = new Set(raw.map((it, idx) => String(it.id ?? idx)));
+    for (const er of extraResults) {
+      for (const it of er.raw) {
+        const idKey = String(it.id ?? "");
+        if (!idKey || !seenIds.has(idKey)) {
+          if (idKey) seenIds.add(idKey);
+          raw.push(it);
+        }
+      }
+    }
+    return { raw, total };
+  };
+
   const res = await withJsonCache<{ items: VodItem[]; categories: VodCategory[]; totalItems: number }>(
     env,
     ctx,
@@ -1003,17 +1096,12 @@ export async function getVodList(
     ttl,
     Boolean(opts.bypass),
     async () => {
-      const [categories, listApi] = await Promise.all([
-        getVodCategories(env, ctx, portal, portalKey, token, proxyOpts, opts.type, Boolean(opts.bypass), logger),
-        stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
-          env,
-          ctx,
-          portal,
-          `type=${opts.type}&action=get_ordered_list&category=${encodeURIComponent(category)}&p=${page}&search=${encodeURIComponent(search)}&sortby=added&JsHttpRequest=1-xml`,
-          token,
-          proxyOpts,
-          logger
-        ),
+      const [categories, firstBundle] = await Promise.all([
+        getVodCategories(env, ctx, portal, portalKey, token, proxyOpts, opts.type, Boolean(opts.bypass), logger).catch((err) => {
+          logger?.warn("vod_categories_failed", { type: opts.type, error: err instanceof Error ? err.message : String(err) });
+          return [] as VodCategory[];
+        }),
+        fetchOrderedPages(opts.type, category, page, pages, search),
       ]);
 
       const catMap = new Map<string, string>();
@@ -1021,9 +1109,10 @@ export async function getVodList(
         catMap.set(String(c.id), c.title || (opts.type === "series" ? "Series" : "Movies"));
       }
 
-      const rawItems = Array.isArray(listApi.data.js?.data) ? listApi.data.js!.data : [];
+      const rawItems = firstBundle.raw;
+      let totalItems = firstBundle.total;
+
       let items: VodItem[] = rawItems.map((item, idx) => mapRawItem(item, idx, catMap, opts.type === "series"));
-      let totalItems = Number(listApi.data.js?.total_items ?? items.length) || items.length;
       let effectiveCategories = categories;
 
       // For VOD Movies on default category=*, keep movies only (avoid mixing TV Series into /vod.m3u8)
@@ -1047,24 +1136,15 @@ export async function getVodList(
             );
           if (movieCat) {
             try {
-              const mcApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
-                env,
-                ctx,
-                portal,
-                `type=vod&action=get_ordered_list&category=${encodeURIComponent(String(movieCat.id))}&p=${page}&sortby=added&JsHttpRequest=1-xml`,
-                token,
-                proxyOpts,
-                logger
-              );
-              const mcRaw = Array.isArray(mcApi.data.js?.data) ? mcApi.data.js!.data : [];
-              const mcItems = mcRaw.map((item, idx) => mapRawItem(item, idx, catMap, false));
+              const mcPage = await fetchOrderedPages("vod", String(movieCat.id), page, pages, "");
+              const mcItems = mcPage.raw.map((item, idx) => mapRawItem(item, idx, catMap, false));
               const mcMovies = mcItems.filter((it) => !it.isSeries);
               if (mcMovies.length > 0) {
                 items = mcMovies;
-                totalItems = Number(mcApi.data.js?.total_items ?? mcMovies.length) || mcMovies.length;
+                totalItems = mcPage.total || mcMovies.length;
               } else if (mcItems.length > 0) {
                 items = mcItems;
-                totalItems = Number(mcApi.data.js?.total_items ?? mcItems.length) || mcItems.length;
+                totalItems = mcPage.total || mcItems.length;
               }
             } catch (err) {
               logger?.warn("vod_movie_category_fallback_failed", { error: err instanceof Error ? err.message : String(err) });
@@ -1085,25 +1165,16 @@ export async function getVodList(
             : undefined;
           const targetCat = seriesCat ? String(seriesCat.id) : category;
 
-          const vodApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
-            env,
-            ctx,
-            portal,
-            `type=vod&action=get_ordered_list&category=${encodeURIComponent(targetCat)}&p=${page}&search=${encodeURIComponent(search)}&sortby=added&JsHttpRequest=1-xml`,
-            token,
-            proxyOpts,
-            logger
-          );
-          const vodRaw = Array.isArray(vodApi.data.js?.data) ? vodApi.data.js!.data : [];
+          const vodPage = await fetchOrderedPages("vod", targetCat, page, pages, search);
           const seriesLike = seriesCat
-            ? vodRaw
-            : vodRaw.filter(
+            ? vodPage.raw
+            : vodPage.raw.filter(
                 (it) => it.is_series === 1 || it.is_series === "1" || /series|show|serial/i.test(String(vCatMap.get(String(it.category_id || "")) || ""))
               );
           if (seriesLike.length > 0) {
             effectiveCategories = vodCats.length > 0 ? vodCats : categories;
             items = seriesLike.map((item, idx) => mapRawItem(item, idx, vCatMap, true));
-            totalItems = Number(vodApi.data.js?.total_items ?? items.length) || items.length;
+            totalItems = vodPage.total || items.length;
           }
         } catch (err) {
           logger?.warn("series_vod_fallback_failed", { error: err instanceof Error ? err.message : String(err) });
@@ -1278,9 +1349,13 @@ export async function createStreamLink(
     // Many Stalker portals require type=vod for series create_link calls!
     addAttempt("vod", cmd, opts.episode);
     addAttempt(opts.type, cmd, opts.episode, true);
-  } else if (opts.type === "vod" && !opts.episode && /\.mpg$/i.test(cmd)) {
-    // Portals like Ditto return invalid "?token=..." for series stored in VOD unless &series=1 is passed
-    addAttempt("vod", cmd, 1);
+    addAttempt("vod", cmd, opts.episode, true);
+  } else if (opts.type === "vod") {
+    if (!opts.episode && /\.mpg$/i.test(cmd)) {
+      // Portals like Ditto return invalid "?token=..." for series stored in VOD unless &series=1 is passed
+      addAttempt("vod", cmd, 1);
+    }
+    addAttempt("vod", cmd, opts.episode, true);
   }
 
   // Some Ministra/Stalker portals (e.g. Fusion/gk) list "/media/<id>.mpg" but require "/media/file_<id>.mpg" in create_link
@@ -1288,11 +1363,17 @@ export async function createStreamLink(
   if (mediaIdMatch) {
     const fileCmd = `/media/file_${mediaIdMatch[1]}.mpg`;
     addAttempt("vod", fileCmd, opts.episode);
+    addAttempt("vod", fileCmd, opts.episode, true);
     if (opts.type === "series") {
       addAttempt("series", fileCmd, opts.episode);
     } else if (!opts.episode) {
       addAttempt("vod", fileCmd, 1);
     }
+  } else if ((opts.type === "vod" || opts.type === "series") && /^\d+$/.test(cmd.trim())) {
+    const idNum = cmd.trim();
+    addAttempt("vod", `/media/file_${idNum}.mpg`, opts.episode);
+    addAttempt("vod", `/media/${idNum}.mpg`, opts.episode);
+    addAttempt("vod", `/media/file_${idNum}.mpg`, opts.episode, true);
   }
 
   let lastErr: unknown = null;
