@@ -1428,6 +1428,86 @@ export async function createStreamLink(
   return "";
 }
 
+export function buildCatchupUrlFromLive(
+  liveUrl: string,
+  utc: number,
+  lutc: number,
+  durationSec = 3600
+): string {
+  const parsed = new URL(liveUrl);
+  // Flussonic archive URLs: .../index.m3u8 -> .../index-<utc>-<duration>.m3u8 when no token query is present
+  if (/\/(index|mono|video)\.m3u8$/i.test(parsed.pathname) && !parsed.search) {
+    parsed.searchParams.set("utc", String(utc));
+    parsed.searchParams.set("lutc", String(lutc));
+    return parsed.toString();
+  }
+  parsed.searchParams.set("utc", String(utc));
+  parsed.searchParams.set("lutc", String(lutc));
+  if (durationSec > 0 && !parsed.searchParams.has("duration")) {
+    parsed.searchParams.set("duration", String(durationSec));
+  }
+  return parsed.toString();
+}
+
+export async function createCatchupStreamLink(
+  env: AppEnv,
+  ctx: ExecutionContext | null,
+  portal: PortalConfig,
+  token: string,
+  proxyOpts: ProxyFetchOptions,
+  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string },
+  logger?: RequestLogger
+): Promise<string> {
+  const utc = Math.floor(opts.utc);
+  const lutc = Math.floor(opts.lutc || Date.now() / 1000);
+  const duration = Math.max(60, Math.floor(opts.duration || 3600));
+
+  // 1. Try Stalker tv_archive create_link if epgId is provided
+  if (opts.epgId) {
+    const archiveCmds = [`auto /media/${opts.epgId}.mpg`, `/media/${opts.epgId}.mpg`];
+    for (const cmd of archiveCmds) {
+      try {
+        const query = `type=tv_archive&action=create_link&cmd=${encodeURIComponent(cmd)}&series=&forced_storage=0&disable_ad=0&download=0&JsHttpRequest=1-xml`;
+        const api = await stalkerGetJson<{ cmd?: string; url?: string; link?: string; stream?: string }>(
+          env,
+          ctx,
+          portal,
+          query,
+          token,
+          proxyOpts,
+          logger
+        );
+        const jsObj = api.data.js && typeof api.data.js === "object" ? api.data.js : {};
+        const raw = String(jsObj.cmd || jsObj.url || jsObj.link || jsObj.stream || "").trim();
+        if (raw) {
+          const resolved = resolveReturnedStreamUrl(portal, raw);
+          if (/^https?:\/\//i.test(resolved)) {
+            return resolved;
+          }
+        }
+      } catch (err) {
+        logger?.warn("tv_archive_create_link_failed", {
+          epgId: opts.epgId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  // 2. Fallback: create live stream link and attach universal utc/lutc/duration timeshift parameters
+  const liveUrl = await createStreamLink(
+    env,
+    ctx,
+    portal,
+    token,
+    proxyOpts,
+    { type: "itv", idOrCmd: opts.idOrCmd },
+    logger
+  );
+  if (!liveUrl) return "";
+  return buildCatchupUrlFromLive(liveUrl, utc, lutc, duration);
+}
+
 export async function getShortEpg(
   env: AppEnv,
   ctx: ExecutionContext | null,
@@ -1436,16 +1516,26 @@ export async function getShortEpg(
   proxyOpts: ProxyFetchOptions,
   channelId: string,
   size = 10,
-  logger?: RequestLogger
+  logger?: RequestLogger,
+  portalKey?: string
 ): Promise<EpgProgram[]> {
-  const api = await stalkerGetJson<EpgProgram[]>(
-    env,
-    ctx,
-    portal,
-    `type=itv&action=get_short_epg&ch_id=${encodeURIComponent(channelId)}&size=${size}&JsHttpRequest=1-xml`,
-    token,
-    proxyOpts,
-    logger
-  );
-  return Array.isArray(api.data.js) ? api.data.js : [];
+  const fetchEpg = async (): Promise<EpgProgram[]> => {
+    const api = await stalkerGetJson<EpgProgram[]>(
+      env,
+      ctx,
+      portal,
+      `type=itv&action=get_short_epg&ch_id=${encodeURIComponent(channelId)}&size=${size}&JsHttpRequest=1-xml`,
+      token,
+      proxyOpts,
+      logger
+    );
+    return Array.isArray(api.data.js) ? api.data.js : [];
+  };
+
+  if (portalKey) {
+    const key = `${portalCachePrefix(portalKey)}epg:${channelId}:${size}`;
+    const res = await withJsonCache<EpgProgram[]>(env, ctx, key, 120, false, fetchEpg, (arr) => arr.length > 0);
+    return res.value;
+  }
+  return fetchEpg();
 }

@@ -1,6 +1,6 @@
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { cacheGetJson, cachePutJson } from "../src/cache";
+import { cacheDeletePrefix, cacheGetJson, cachePutJson } from "../src/cache";
 import { maskMac, normalizeHost, parseCustomProxyUrl, resolveProxyOptions } from "../src/config";
 import { computeStalkerDeviceInfo, generateHardwareVersions, timingSafeEqualStrings } from "../src/crypto";
 import { filterAndSortChannels, generateM3U } from "../src/m3u";
@@ -12,6 +12,7 @@ import {
   parseHttpResponseHead,
   parseTextProxyList,
 } from "../src/proxy";
+import { buildCatchupUrlFromLive } from "../src/stalker";
 import { isAllowedUpstreamUrl, rewriteHlsManifest } from "../src/stream";
 import type { AppEnv, Channel, PortalConfig } from "../src/types";
 
@@ -559,5 +560,35 @@ describe("Workers runtime KV & HTTP endpoints", () => {
 
     const m3uAliasResp = await exports.default.fetch("https://example.com/vod.m3u");
     expect(m3uAliasResp.status).toBe(400);
+  });
+
+  it("emits catchup-source in M3U, builds catchup URLs, and handles L1+KV cache invalidation", async () => {
+    const m3u = generateM3U({
+      origin: "https://worker.example.com",
+      portal: samplePortal,
+      profile: {},
+      accountInfo: {},
+      clientIp: "1.1.1.1",
+      channels: [sampleChannels[0]],
+      options: { type: "live", streamMode: "proxy", portalId: "demo", includeInfo: false },
+    });
+    expect(m3u).toContain('catchup="default"');
+    expect(m3u).toContain('catchup-days="7"');
+    expect(m3u).toContain("https://worker.example.com/catchup/101.m3u8?portal=demo&mode=proxy&utc={utc}&lutc={lutc}&duration={duration}");
+
+    const cu = buildCatchupUrlFromLive("https://cdn.example.com/live/101/index.m3u8?token=abc", 1700000000, 1700003600, 1800);
+    expect(cu).toContain("token=abc");
+    expect(cu).toContain("utc=1700000000");
+    expect(cu).toContain("lutc=1700003600");
+    expect(cu).toContain("duration=1800");
+
+    const tsResp = await exports.default.fetch("https://example.com/timeshift/default/any/60/2026-12-30:10-00/101.ts");
+    expect(tsResp.status).toBe(400);
+
+    const appEnv = env as unknown as AppEnv;
+    await cachePutJson(appEnv, "portal:abc:epg:1", [{ name: "Show" }], 120);
+    expect(await cacheGetJson(appEnv, "portal:abc:epg:1")).toEqual([{ name: "Show" }]);
+    await cacheDeletePrefix(appEnv, "portal:abc:");
+    expect(await cacheGetJson(appEnv, "portal:abc:epg:1")).toBeNull();
   });
 });

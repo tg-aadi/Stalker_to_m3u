@@ -231,13 +231,15 @@ export function generateM3U(input: GenerateM3UInput): string {
       ? { proxy: "only", proxy_country: "IN" }
       : {};
   const suffix = buildQuerySuffix(effectiveOpts, portal.id, strictExtra);
+  const catchupJoin = suffix ? "&" : "?";
   for (const ch of channels) {
+    const catchupUrl = `${origin}/catchup/${encodeURIComponent(ch.streamId)}.m3u8${suffix}${catchupJoin}utc={utc}&lutc={lutc}&duration={duration}`;
     const attrs = [
       `tvg-id="${escapeAttr(ch.tvgId)}"`,
       `tvg-name="${escapeAttr(ch.name)}"`,
       ch.logo ? `tvg-logo="${escapeAttr(ch.logo)}"` : "",
       ch.number ? `tvg-chno="${escapeAttr(ch.number)}"` : "",
-      ch.archive ? `catchup="default"` : "",
+      ch.archive ? `catchup="default" catchup-days="${ch.archiveDuration || 7}" catchup-source="${escapeAttr(catchupUrl)}"` : "",
       `group-title="${escapeAttr(ch.groupTitle)}"`,
     ]
       .filter(Boolean)

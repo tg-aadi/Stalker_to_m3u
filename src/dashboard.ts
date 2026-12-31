@@ -1049,7 +1049,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
             '<button class="btn-sm btn-primary" data-play="' + escapeHtml(url) + '" data-play-title="' + escapeHtml(ch.name) + '" data-play-live="1">▶ Watch</button>' +
             '<button class="btn-sm" data-copy="' + escapeHtml(url) + '">Copy</button>' +
             '<a class="btn btn-sm" href="' + escapeHtml(url) + '" target="_blank" rel="noopener">Open</a>' +
-            '<button class="btn-sm" data-epg="' + escapeHtml(ch.id) + '" data-epg-name="' + escapeHtml(ch.name) + '">EPG</button>' +
+            '<button class="btn-sm" data-epg="' + escapeHtml(ch.id) + '" data-epg-name="' + escapeHtml(ch.name) + '" data-epg-stream="' + escapeHtml(ch.streamId) + '" data-epg-archive="' + (ch.archive ? "1" : "0") + '">' + (ch.archive ? "EPG / Catchup" : "EPG") + '</button>' +
           '</div>';
         const img = card.querySelector("img");
         img.onerror = () => { img.onerror = null; img.src = fallbackIcon(ch.name); };
@@ -1794,7 +1794,12 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       }
       const epgBtn = e.target.closest("[data-epg]");
       if (epgBtn) {
-        showEpg(epgBtn.getAttribute("data-epg"), epgBtn.getAttribute("data-epg-name"));
+        showEpg(
+          epgBtn.getAttribute("data-epg"),
+          epgBtn.getAttribute("data-epg-name"),
+          epgBtn.getAttribute("data-epg-stream") || "",
+          epgBtn.getAttribute("data-epg-archive") === "1"
+        );
         return;
       }
       const epBtn = e.target.closest("[data-episodes]");

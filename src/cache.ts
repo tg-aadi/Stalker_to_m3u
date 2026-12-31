@@ -5,15 +5,45 @@ export interface CacheResult<T> {
   hit: boolean;
 }
 
+const L1_MAX_ENTRIES = 200;
+const l1Cache = new Map<string, { value: unknown; expiresAt: number }>();
+
+function l1Get<T>(key: string): T | null {
+  const entry = l1Cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    l1Cache.delete(key);
+    return null;
+  }
+  return entry.value as T;
+}
+
+function l1Set<T>(key: string, value: T, ttlSeconds: number): void {
+  if (ttlSeconds <= 0) return;
+  if (l1Cache.size >= L1_MAX_ENTRIES) {
+    const oldestKey = l1Cache.keys().next().value;
+    if (oldestKey !== undefined) l1Cache.delete(oldestKey);
+  }
+  // Keep L1 slightly shorter than KV (max 180s) so multi-isolate updates stay fresh
+  const l1TtlMs = Math.min(ttlSeconds, 180) * 1000;
+  l1Cache.set(key, { value, expiresAt: Date.now() + l1TtlMs });
+}
+
 function getKv(env: AppEnv): KVNamespace | null {
   return env.STALKER_KV ?? null;
 }
 
 export async function cacheGetJson<T>(env: AppEnv, key: string): Promise<T | null> {
+  const mem = l1Get<T>(key);
+  if (mem !== null) return mem;
+
   const kv = getKv(env);
   if (!kv) return null;
   try {
     const raw = await kv.get(key, "json");
+    if (raw !== null && raw !== undefined) {
+      l1Set(key, raw, 120);
+    }
     return (raw as T | null) ?? null;
   } catch {
     return null;
@@ -26,6 +56,7 @@ export async function cachePutJson<T>(
   value: T,
   ttlSeconds: number
 ): Promise<void> {
+  l1Set(key, value, ttlSeconds);
   const kv = getKv(env);
   if (!kv) return;
   const expirationTtl = Math.max(60, Math.floor(ttlSeconds));
@@ -37,6 +68,7 @@ export async function cachePutJson<T>(
 }
 
 export async function cacheDelete(env: AppEnv, key: string): Promise<void> {
+  l1Cache.delete(key);
   const kv = getKv(env);
   if (!kv) return;
   try {
@@ -47,6 +79,11 @@ export async function cacheDelete(env: AppEnv, key: string): Promise<void> {
 }
 
 export async function cacheDeletePrefix(env: AppEnv, prefix: string): Promise<number> {
+  for (const k of Array.from(l1Cache.keys())) {
+    if (!prefix || k.startsWith(prefix)) {
+      l1Cache.delete(k);
+    }
+  }
   const kv = getKv(env);
   if (!kv) return 0;
   let deleted = 0;

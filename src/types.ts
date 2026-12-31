@@ -110,6 +110,7 @@ export interface Channel {
   number?: string;
   hd?: boolean;
   archive?: boolean;
+  archiveDuration?: number;
 }
 
 export interface VodCategory {
@@ -158,6 +159,7 @@ export interface EpgProgram {
   start_timestamp?: number;
   stop_timestamp?: number;
   duration?: number;
+  mark_archive?: number | string;
 }
 
 export type ProxyProtocol = "http" | "https" | "socks5" | "socks4";

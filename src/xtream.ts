@@ -71,9 +71,18 @@ export async function saveXtreamCmdMap(
   kind: "live" | "vod" | "series" | "ep",
   entries: Record<string, string>
 ): Promise<void> {
-  if (Object.keys(entries).length === 0) return;
+  const keys = Object.keys(entries);
+  if (keys.length === 0) return;
   const key = `${portalCachePrefix(portalKey)}xtream:map:${kind}`;
   const existing = (await cacheGetJson<Record<string, string>>(env, key)) ?? {};
+  let changed = false;
+  for (const k of keys) {
+    if (existing[k] !== entries[k]) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return;
   const merged = { ...existing, ...entries };
   const write = cachePutJson(env, key, merged, 24 * 60 * 60);
   ctx.waitUntil(write);
@@ -201,7 +210,7 @@ export async function handleXtreamPlayerApi(
         custom_sid: "",
         tv_archive: ch.archive ? 1 : 0,
         direct_source: "",
-        tv_archive_duration: ch.archive ? 1 : 0,
+        tv_archive_duration: ch.archive ? (ch.archiveDuration || 7) : 0,
       };
     });
     await saveXtreamCmdMap(env, ctx, portalKey, "live", liveMap);
@@ -400,22 +409,33 @@ export async function handleXtreamPlayerApi(
     });
   }
 
-  if (action === "get_short_epg") {
+  if (action === "get_short_epg" || action === "get_simple_data_table") {
     const chId = (await lookupXtreamCmd(env, portalKey, "live", streamId)) || streamId;
-    const programs = await getShortEpg(env, ctx, portal, session.token, proxyOpts, chId, limit, logger);
+    const epgSize = action === "get_simple_data_table" ? Math.max(limit, 40) : limit;
+    const programs = await getShortEpg(env, ctx, portal, session.token, proxyOpts, chId, epgSize, logger, portalKey);
+    const nowSec = Math.floor(Date.now() / 1000);
     return xtreamJson({
-      epg_listings: programs.map((p, idx) => ({
-        id: p.id || String(idx + 1),
-        epg_id: chId,
-        title: btoa(unescape(encodeURIComponent(p.name || "Program"))),
-        lang: "en",
-        start: p.time || "",
-        end: p.time_to || "",
-        description: btoa(unescape(encodeURIComponent(p.descr || ""))),
-        channel_id: chId,
-        start_timestamp: String(p.start_timestamp || 0),
-        stop_timestamp: String(p.stop_timestamp || 0),
-      })),
+      epg_listings: programs.map((p, idx) => {
+        const startTs = Number(p.start_timestamp || 0);
+        const stopTs = Number(p.stop_timestamp || 0);
+        const hasArchive =
+          p.mark_archive === 1 || p.mark_archive === "1" || (stopTs > 0 && stopTs < nowSec) ? 1 : 0;
+        const nowPlaying = startTs > 0 && stopTs > 0 && nowSec >= startTs && nowSec <= stopTs ? 1 : 0;
+        return {
+          id: p.id || String(idx + 1),
+          epg_id: chId,
+          title: btoa(unescape(encodeURIComponent(p.name || "Program"))),
+          lang: "en",
+          start: p.time || "",
+          end: p.time_to || "",
+          description: btoa(unescape(encodeURIComponent(p.descr || ""))),
+          channel_id: chId,
+          start_timestamp: String(startTs),
+          stop_timestamp: String(stopTs),
+          now_playing: nowPlaying,
+          has_archive: hasArchive,
+        };
+      }),
     });
   }
 

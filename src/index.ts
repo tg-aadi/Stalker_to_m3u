@@ -29,6 +29,7 @@ import { createRequestLogger } from "./logger";
 import { generateM3U } from "./m3u";
 import { fetchThroughProxy, getProxyPool } from "./proxy";
 import {
+  createCatchupStreamLink,
   createStreamLink,
   diagnosePortal,
   getChannels,
@@ -230,6 +231,82 @@ async function handleVodOrLiveStream(
   });
 }
 
+function parseCatchupStartSeconds(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number.parseInt(trimmed, 10);
+    return num > 1e11 ? Math.floor(num / 1000) : num;
+  }
+  // Xtream format: YYYY-MM-DD:HH-mm or YYYY-MM-DD HH:mm:ss
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[:T\s](\d{2})[-:](\d{2})(?:[-:](\d{2}))?$/);
+  if (m) {
+    const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || "00"}Z`;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) return Math.floor(ms / 1000);
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : 0;
+}
+
+async function handleCatchupStream(
+  request: Request,
+  env: AppEnv,
+  ctx: ExecutionContext,
+  url: URL,
+  portal: PortalConfig,
+  portalKey: string,
+  logger: ReturnType<typeof createRequestLogger>,
+  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string }
+): Promise<Response> {
+  const proxyOpts = resolveProxyOptions(env, url, portal);
+  const customUa = url.searchParams.get("ua") || portal.userAgent;
+  const modeParam = (url.searchParams.get("mode") || url.searchParams.get("stream_mode") || "").toLowerCase();
+  const streamMode = modeParam === "proxy" ? "proxy" : modeParam === "redirect" ? "redirect" : env.DEFAULT_STREAM_MODE === "proxy" ? "proxy" : "redirect";
+
+  let session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, false, logger);
+  let streamUrl = "";
+  let lastLinkErr = "";
+  try {
+    streamUrl = await createCatchupStreamLink(env, ctx, portal, session.token, proxyOpts, opts, logger);
+  } catch (err) {
+    lastLinkErr = err instanceof Error ? err.message : String(err);
+    logger.warn("catchup_link_retry_after_refresh", { error: lastLinkErr });
+  }
+
+  if (!streamUrl && session.cached) {
+    await invalidateSession(env, portalKey);
+    session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, true, logger);
+    try {
+      streamUrl = await createCatchupStreamLink(env, ctx, portal, session.token, proxyOpts, opts, logger);
+    } catch (err) {
+      lastLinkErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  if (!streamUrl) {
+    return jsonResponse({ error: lastLinkErr || "No catchup stream URL returned by portal" }, 502);
+  }
+
+  if (streamMode === "proxy") {
+    return proxyMediaStream(env, ctx, request, streamUrl, {
+      userAgent: customUa,
+      referer: `${portal.protocol}://${portal.host}/stalker_portal/c/`,
+      proxyOpts,
+      passthroughParams: getPassthroughParams(url),
+      logger,
+    });
+  }
+
+  return new Response(null, {
+    status: 302,
+    headers: withCors({
+      Location: streamUrl,
+      "X-Used-Proxy": session.usedProxy || "DIRECT",
+    }),
+  });
+}
+
 async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -334,6 +411,31 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       kind: "series",
       idOrCmd: epCmd,
       episode: epNum,
+    });
+  }
+
+  // Xtream catchup/timeshift routes: /timeshift/:user/:pass/:duration/:start/:id.ts and /streaming/timeshift.php
+  const xtreamTimeshiftMatch = path.match(/^\/timeshift\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.(ts|m3u8))?$/i);
+  if (xtreamTimeshiftMatch || path === "/streaming/timeshift.php") {
+    const xtUser = xtreamTimeshiftMatch ? decodeURIComponent(xtreamTimeshiftMatch[1]) : (url.searchParams.get("username") || "");
+    const xtPass = xtreamTimeshiftMatch ? decodeURIComponent(xtreamTimeshiftMatch[2]) : (url.searchParams.get("password") || "");
+    const rawDuration = xtreamTimeshiftMatch ? decodeURIComponent(xtreamTimeshiftMatch[3]) : (url.searchParams.get("duration") || "60");
+    const rawStart = xtreamTimeshiftMatch ? decodeURIComponent(xtreamTimeshiftMatch[4]) : (url.searchParams.get("start") || "");
+    const rawStream = xtreamTimeshiftMatch ? decodeURIComponent(xtreamTimeshiftMatch[5]) : (url.searchParams.get("stream") || "");
+
+    const auth = await resolveXtreamCredentials(env, xtUser, xtPass);
+    if (!auth.ok) return jsonResponse({ error: "Unauthorized" }, 401);
+    if (!auth.portal) return jsonResponse({ error: "No Stalker-Portal configured" }, 400);
+
+    const xtPortalKey = await getPortalCacheKey(auth.portal);
+    const mapped = await lookupXtreamCmd(env, xtPortalKey, "live", rawStream);
+    const utc = parseCatchupStartSeconds(rawStart) || Math.floor(Date.now() / 1000) - 3600;
+    const durationMin = Math.max(1, Number.parseInt(rawDuration, 10) || 60);
+    return handleCatchupStream(request, env, ctx, url, auth.portal, xtPortalKey, logger, {
+      idOrCmd: mapped || rawStream,
+      utc,
+      lutc: Math.floor(Date.now() / 1000),
+      duration: durationMin * 60,
     });
   }
 
@@ -1089,7 +1191,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       proxyOpts,
       false,
       logger,
-      (s) => getShortEpg(env, ctx, portal, s.token, proxyOpts, chId, 12, logger)
+      (s) => getShortEpg(env, ctx, portal, s.token, proxyOpts, chId, 30, logger, portalKey)
     );
     return jsonResponse({ channelId: chId, count: programs.length, programs });
   }
@@ -1215,6 +1317,23 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
         "X-Cache-Status": cached ? "HIT" : "MISS",
         "X-Used-Proxy": session.usedProxy || "DIRECT",
       }),
+    });
+  }
+
+  // Catchup / Timeshift stream route: /catchup/:id.m3u8?utc=...&lutc=...&duration=...&epg_id=...
+  const catchupMatch = path.match(/^\/catchup\/([^/]+?)(?:\.(m3u8|ts))?$/i);
+  if (catchupMatch) {
+    const idParam = decodeURIComponent(catchupMatch[1]);
+    const utc = parseCatchupStartSeconds(url.searchParams.get("utc") || url.searchParams.get("start")) || Math.floor(Date.now() / 1000) - 3600;
+    const lutc = parseCatchupStartSeconds(url.searchParams.get("lutc")) || Math.floor(Date.now() / 1000);
+    const duration = Number.parseInt(url.searchParams.get("duration") || "3600", 10) || 3600;
+    const epgId = url.searchParams.get("epg_id")?.trim() || undefined;
+    return handleCatchupStream(request, env, ctx, url, portal, portalKey, logger, {
+      idOrCmd: idParam,
+      utc,
+      lutc,
+      duration,
+      epgId,
     });
   }
 
