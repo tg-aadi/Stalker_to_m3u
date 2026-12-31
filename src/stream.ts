@@ -138,18 +138,28 @@ export async function proxyMediaStream(
     upstreamHeaders.set("Accept", accept);
   }
 
-  const fetchResult = await proxyFetch(
-    env,
-    ctx,
-    targetUrl,
-    {
-      method: request.method === "HEAD" ? "HEAD" : "GET",
-      headers: upstreamHeaders,
-      redirect: "follow",
-    },
-    options.proxyOpts,
-    options.logger
-  );
+  let fetchResult: Awaited<ReturnType<typeof proxyFetch>>;
+  try {
+    fetchResult = await proxyFetch(
+      env,
+      ctx,
+      targetUrl,
+      {
+        method: request.method === "HEAD" ? "HEAD" : "GET",
+        headers: upstreamHeaders,
+        redirect: "follow",
+      },
+      options.proxyOpts,
+      options.logger
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    options.logger?.warn("proxy_media_fetch_failed", { targetUrl: targetUrl.slice(0, 120), error: msg });
+    return new Response(JSON.stringify({ error: `Upstream stream fetch failed: ${msg}` }), {
+      status: 502,
+      headers: withCors({ "Content-Type": "application/json" }),
+    });
+  }
 
   const upstream = fetchResult.response;
   const contentType = upstream.headers.get("Content-Type") || "application/octet-stream";

@@ -30,7 +30,7 @@ import { generateM3U } from "./m3u";
 import { fetchThroughProxy, getProxyPool } from "./proxy";
 import {
   analyzePortalFeatures,
-  createCatchupStreamLink,
+  createCatchupStreamCandidates,
   createStreamLink,
   diagnosePortal,
   getChannels,
@@ -264,46 +264,85 @@ async function handleCatchupStream(
   const customUa = url.searchParams.get("ua") || portal.userAgent;
   const modeParam = (url.searchParams.get("mode") || url.searchParams.get("stream_mode") || "").toLowerCase();
   const streamMode = modeParam === "proxy" ? "proxy" : modeParam === "redirect" ? "redirect" : env.DEFAULT_STREAM_MODE === "proxy" ? "proxy" : "redirect";
+  const referer = portal.apiPath && !portal.apiPath.startsWith("/stalker_portal/")
+    ? `${portal.protocol}://${portal.host}/c/`
+    : `${portal.protocol}://${portal.host}/stalker_portal/c/`;
 
   let session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, false, logger);
-  let streamUrl = "";
-  let lastLinkErr = "";
-  const catchupOpts = { ...opts, portalKey };
+
+  // Best-effort channel lookup so EPG ch_id and cmd match even if streamId != id
+  let resolvedIdOrCmd = opts.idOrCmd;
+  let resolvedChannelId = opts.idOrCmd;
   try {
-    streamUrl = await createCatchupStreamLink(env, ctx, portal, session.token, proxyOpts, catchupOpts, logger);
+    const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger);
+    const chMatch = bundle.channels.find((c) => c.streamId === opts.idOrCmd || c.id === opts.idOrCmd);
+    if (chMatch) {
+      resolvedChannelId = chMatch.id;
+      if (chMatch.cmd) resolvedIdOrCmd = chMatch.cmd;
+    }
+  } catch {
+    // Non-fatal: proceed with opts.idOrCmd
+  }
+
+  let candidates: string[] = [];
+  let lastLinkErr = "";
+  const catchupOpts = { ...opts, idOrCmd: resolvedIdOrCmd, channelId: resolvedChannelId, portalKey };
+  try {
+    candidates = await createCatchupStreamCandidates(env, ctx, portal, session.token, proxyOpts, catchupOpts, logger);
   } catch (err) {
     lastLinkErr = err instanceof Error ? err.message : String(err);
     logger.warn("catchup_link_retry_after_refresh", { error: lastLinkErr });
   }
 
-  if (!streamUrl && session.cached) {
+  if (candidates.length === 0 && session.cached) {
     await invalidateSession(env, portalKey);
     session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, true, logger);
     try {
-      streamUrl = await createCatchupStreamLink(env, ctx, portal, session.token, proxyOpts, catchupOpts, logger);
+      candidates = await createCatchupStreamCandidates(env, ctx, portal, session.token, proxyOpts, catchupOpts, logger);
     } catch (err) {
       lastLinkErr = err instanceof Error ? err.message : String(err);
     }
   }
 
-  if (!streamUrl) {
+  const validCandidates = candidates.filter((u) => {
+    try {
+      const parsed = new URL(u);
+      return parsed.origin !== url.origin;
+    } catch {
+      return false;
+    }
+  });
+
+  if (validCandidates.length === 0) {
     return jsonResponse({ error: lastLinkErr || "No catchup stream URL returned by portal" }, 502);
   }
 
   if (streamMode === "proxy") {
-    return proxyMediaStream(env, ctx, request, streamUrl, {
-      userAgent: customUa,
-      referer: `${portal.protocol}://${portal.host}/stalker_portal/c/`,
-      proxyOpts,
-      passthroughParams: getPassthroughParams(url),
-      logger,
-    });
+    let lastResp: Response | null = null;
+    for (const candidateUrl of validCandidates.slice(0, 4)) {
+      const resp = await proxyMediaStream(env, ctx, request, candidateUrl, {
+        userAgent: customUa,
+        referer,
+        proxyOpts,
+        passthroughParams: getPassthroughParams(url),
+        logger,
+      });
+      if (resp.ok || resp.status === 206) {
+        return resp;
+      }
+      logger.warn("catchup_proxy_candidate_failed", { status: resp.status, url: candidateUrl.slice(0, 120) });
+      if (lastResp) {
+        try { await lastResp.body?.cancel(); } catch {}
+      }
+      lastResp = resp;
+    }
+    if (lastResp) return lastResp;
   }
 
   return new Response(null, {
     status: 302,
     headers: withCors({
-      Location: streamUrl,
+      Location: validCandidates[0],
       "X-Used-Proxy": session.usedProxy || "DIRECT",
     }),
   });
@@ -1056,10 +1095,14 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     if (!targetUrl) {
       return jsonResponse({ error: "Missing ?u= target URL" }, 400);
     }
-    const proxyOpts = resolveProxyOptions(env, url, null);
-    const ua = url.searchParams.get("ua") || env.DEFAULT_USER_AGENT || "VLC/3.0.20 LibVLC/3.0.20";
+    const segResolved = await resolvePortalConfig(env, url).catch(() => ({ portal: null, queryCreds: {}, source: null }));
+    const segPortal = segResolved.portal;
+    const proxyOpts = resolveProxyOptions(env, url, segPortal);
+    const ua = url.searchParams.get("ua") || segPortal?.userAgent || env.DEFAULT_USER_AGENT || "VLC/3.0.20 LibVLC/3.0.20";
+    const referer = segPortal ? `${segPortal.protocol}://${segPortal.host}/stalker_portal/c/` : undefined;
     return proxyMediaStream(env, ctx, request, targetUrl, {
       userAgent: ua,
+      referer,
       proxyOpts,
       passthroughParams: getPassthroughParams(url),
       logger,

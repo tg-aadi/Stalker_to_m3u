@@ -1447,37 +1447,77 @@ function formatXtreamTimeshiftDate(utcSec: number): string {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}:${pad(d.getUTCHours())}-${pad(d.getUTCMinutes())}`;
 }
 
-export function buildCatchupUrlFromLive(
+export function buildCatchupUrlCandidates(
   liveUrl: string,
   utc: number,
   lutc: number,
   durationSec = 3600
-): string {
-  const parsed = new URL(liveUrl);
+): string[] {
+  const out: string[] = [];
+  const pushUnique = (u: string) => {
+    if (u && !out.includes(u)) out.push(u);
+  };
+
+  let parsed: URL;
+  try {
+    parsed = new URL(liveUrl);
+  } catch {
+    return out;
+  }
+
   // 1. Xtream / XUI upstream: http://host:port/live/user/pass/123.ts -> /timeshift/user/pass/60/YYYY-MM-DD:HH-mm/123.ts
   const xtMatch = parsed.pathname.match(/^\/(?:live\/)?([^/]+)\/([^/]+)\/(\d+)(\.(?:ts|m3u8))?$/i);
   if (xtMatch && !parsed.searchParams.has("token")) {
     const [, user, pass, id, ext = ".ts"] = xtMatch;
     const durMin = Math.max(1, Math.round(durationSec / 60));
     const startStr = formatXtreamTimeshiftDate(utc);
-    parsed.pathname = `/timeshift/${user}/${pass}/${durMin}/${startStr}/${id}${ext}`;
-    return parsed.toString();
+    const tsUrl = new URL(parsed.toString());
+    tsUrl.pathname = `/timeshift/${user}/${pass}/${durMin}/${startStr}/${id}${ext}`;
+    pushUnique(tsUrl.toString());
+    if (ext.toLowerCase() !== ".m3u8") {
+      const m3uUrl = new URL(parsed.toString());
+      m3uUrl.pathname = `/timeshift/${user}/${pass}/${durMin}/${startStr}/${id}.m3u8`;
+      pushUnique(m3uUrl.toString());
+    }
   }
-  // 2. Flussonic archive URLs: .../index.m3u8 -> .../timeshift_abs-<utc>.m3u8
+
+  // 2. Flussonic archive URLs: .../index.m3u8 -> .../timeshift_abs-<utc>.m3u8 & .../index-<utc>-<dur>.m3u8
   if (/\/(index|mono|video)\.m3u8$/i.test(parsed.pathname)) {
-    parsed.pathname = parsed.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/timeshift_abs-${utc}.m3u8`);
-    return parsed.toString();
+    const absUrl = new URL(parsed.toString());
+    absUrl.pathname = absUrl.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/timeshift_abs-${utc}.m3u8`);
+    pushUnique(absUrl.toString());
+
+    const segUrl = new URL(parsed.toString());
+    segUrl.pathname = segUrl.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/index-${utc}-${Math.max(60, durationSec)}.m3u8`);
+    pushUnique(segUrl.toString());
   }
+
   // 3. Stalker / Ministra / Generic universal query timeshift
-  parsed.searchParams.set("utc", String(utc));
-  parsed.searchParams.set("lutc", String(lutc));
-  if (durationSec > 0 && !parsed.searchParams.has("duration")) {
-    parsed.searchParams.set("duration", String(durationSec));
+  const utcUrl = new URL(parsed.toString());
+  utcUrl.searchParams.set("utc", String(utc));
+  utcUrl.searchParams.set("lutc", String(lutc));
+  if (durationSec > 0 && !utcUrl.searchParams.has("duration")) {
+    utcUrl.searchParams.set("duration", String(durationSec));
   }
-  return parsed.toString();
+  pushUnique(utcUrl.toString());
+
+  const tsParamUrl = new URL(parsed.toString());
+  tsParamUrl.searchParams.set("timeshift", String(utc));
+  pushUnique(tsParamUrl.toString());
+
+  return out;
 }
 
-export async function createCatchupStreamLink(
+export function buildCatchupUrlFromLive(
+  liveUrl: string,
+  utc: number,
+  lutc: number,
+  durationSec = 3600
+): string {
+  return buildCatchupUrlCandidates(liveUrl, utc, lutc, durationSec)[0] || liveUrl;
+}
+
+export async function createCatchupStreamCandidates(
   env: AppEnv,
   ctx: ExecutionContext | null,
   portal: PortalConfig,
@@ -1485,13 +1525,16 @@ export async function createCatchupStreamLink(
   proxyOpts: ProxyFetchOptions,
   opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string; portalKey?: string; channelId?: string },
   logger?: RequestLogger
-): Promise<string> {
+): Promise<string[]> {
   const utc = Math.floor(opts.utc);
   const lutc = Math.floor(opts.lutc || Date.now() / 1000);
   const duration = Math.max(60, Math.floor(opts.duration || 3600));
-  let resolvedEpgId = opts.epgId;
+  const candidates: string[] = [];
+  const pushUnique = (u: string) => {
+    if (u && !candidates.includes(u)) candidates.push(u);
+  };
 
-  // Auto-resolve epgId from EPG if caller (e.g. OTT Navigator M3U) only provided utc
+  let resolvedEpgId = opts.epgId;
   if (!resolvedEpgId && utc > 0) {
     try {
       const chLookup = opts.channelId || opts.idOrCmd;
@@ -1527,7 +1570,7 @@ export async function createCatchupStreamLink(
         if (raw) {
           const resolved = resolveReturnedStreamUrl(portal, raw);
           if (/^https?:\/\//i.test(resolved)) {
-            return resolved;
+            pushUnique(resolved);
           }
         }
       } catch (err) {
@@ -1539,18 +1582,43 @@ export async function createCatchupStreamLink(
     }
   }
 
-  // 2. Fallback: create live stream link and transform into Xtream / Flussonic / utc timeshift URL
-  const liveUrl = await createStreamLink(
-    env,
-    ctx,
-    portal,
-    token,
-    proxyOpts,
-    { type: "itv", idOrCmd: opts.idOrCmd },
-    logger
-  );
-  if (!liveUrl) return "";
-  return buildCatchupUrlFromLive(liveUrl, utc, lutc, duration);
+  // 2. Fallback: create live stream link and generate all Xtream / Flussonic / utc timeshift candidates
+  try {
+    const liveUrl = await createStreamLink(
+      env,
+      ctx,
+      portal,
+      token,
+      proxyOpts,
+      { type: "itv", idOrCmd: opts.idOrCmd },
+      logger
+    );
+    if (liveUrl) {
+      for (const cu of buildCatchupUrlCandidates(liveUrl, utc, lutc, duration)) {
+        pushUnique(cu);
+      }
+    }
+  } catch (err) {
+    logger?.warn("catchup_live_link_failed", {
+      idOrCmd: opts.idOrCmd,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return candidates;
+}
+
+export async function createCatchupStreamLink(
+  env: AppEnv,
+  ctx: ExecutionContext | null,
+  portal: PortalConfig,
+  token: string,
+  proxyOpts: ProxyFetchOptions,
+  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string; portalKey?: string; channelId?: string },
+  logger?: RequestLogger
+): Promise<string> {
+  const candidates = await createCatchupStreamCandidates(env, ctx, portal, token, proxyOpts, opts, logger);
+  return candidates[0] || "";
 }
 
 export async function getShortEpg(
