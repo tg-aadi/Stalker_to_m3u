@@ -96,9 +96,15 @@ export async function cacheDelete(env: AppEnv, key: string): Promise<void> {
   }
 }
 
+const PROTECTED_KV_PREFIXES = ["config:", "proxy:hits", "proxy:pinned_portals"];
+
+function isProtectedKvKey(key: string): boolean {
+  return PROTECTED_KV_PREFIXES.some((p) => key.startsWith(p));
+}
+
 export async function cacheDeletePrefix(env: AppEnv, prefix: string): Promise<number> {
   for (const k of Array.from(l1Cache.keys())) {
-    if (!prefix || k.startsWith(prefix)) {
+    if (!isProtectedKvKey(k) && (!prefix || k.startsWith(prefix))) {
       l1Cache.delete(k);
     }
   }
@@ -109,8 +115,9 @@ export async function cacheDeletePrefix(env: AppEnv, prefix: string): Promise<nu
     let cursor: string | undefined;
     do {
       const list = await kv.list({ prefix, cursor, limit: 100 });
-      await Promise.all(list.keys.map((k) => kv.delete(k.name)));
-      deleted += list.keys.length;
+      const targets = list.keys.filter((k) => !isProtectedKvKey(k.name));
+      await Promise.all(targets.map((k) => kv.delete(k.name)));
+      deleted += targets.length;
       cursor = list.list_complete ? undefined : list.cursor;
     } while (cursor);
   } catch {

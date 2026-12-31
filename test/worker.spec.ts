@@ -779,4 +779,30 @@ describe("Workers runtime KV & HTTP endpoints", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("never deletes config:portals, proxy:hits, or proxy:pinned_portals during cache purge", async () => {
+    const appEnv = env as unknown as AppEnv;
+    await cachePutJson(appEnv, "config:portals", [{ id: "keep", name: "Keep", host: "keep.example.com", mac: "00:1A:79:00:00:01" }], 3600);
+    await cachePutJson(appEnv, "proxy:hits", [{ id: "h1" }], 3600);
+    await cachePutJson(appEnv, "proxy:pinned_portals", { keep: { ip: "1.2.3.4", port: 8080 } }, 3600);
+    await cachePutJson(appEnv, "portal:keep:channels:v2", { channels: [1] }, 3600);
+    await cachePutJson(appEnv, "proxies:v4:all:http:IN:0", [{ ip: "1.2.3.4" }], 3600);
+
+    await cacheDeletePrefix(appEnv, "");
+    expect(await cacheGetJson(appEnv, "config:portals")).not.toBeNull();
+    expect(await cacheGetJson(appEnv, "proxy:hits")).not.toBeNull();
+    expect(await cacheGetJson(appEnv, "proxy:pinned_portals")).not.toBeNull();
+    expect(await cacheGetJson(appEnv, "portal:keep:channels:v2")).toBeNull();
+    expect(await cacheGetJson(appEnv, "proxies:v4:all:http:IN:0")).toBeNull();
+
+    await cachePutJson(appEnv, "portal:keep:vod:test", { items: [1] }, 3600);
+    await cachePutJson(appEnv, "proxies:v4:all:socks5:IN:0", [{ ip: "5.6.7.8" }], 3600);
+    const purgeResp = await exports.default.fetch("https://example.com/api/cache/purge?portal=keep&all=1", { method: "POST" });
+    expect(purgeResp.status).toBe(200);
+    expect(await cacheGetJson(appEnv, "config:portals")).not.toBeNull();
+    expect(await cacheGetJson(appEnv, "proxy:hits")).not.toBeNull();
+    expect(await cacheGetJson(appEnv, "proxy:pinned_portals")).not.toBeNull();
+    expect(await cacheGetJson(appEnv, "portal:keep:vod:test")).toBeNull();
+    expect(await cacheGetJson(appEnv, "proxies:v4:all:socks5:IN:0")).toBeNull();
+  });
 });

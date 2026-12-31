@@ -1178,11 +1178,16 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
   const proxyOpts = resolveProxyOptions(env, url, portal);
   const forceRefresh = parseBool(url.searchParams.get("refresh"), false);
 
-  // Cache purge endpoint
+  // Cache purge endpoint (never touches config:*, proxy:hits, or proxy:pinned_portals)
   if (path === "/api/cache/purge" && request.method === "POST") {
-    const prefix = parseBool(url.searchParams.get("all"), false) ? "" : portalCachePrefix(portalKey);
+    if (parseBool(url.searchParams.get("all"), false)) {
+      const d1 = await cacheDeletePrefix(env, "portal:");
+      const d2 = await cacheDeletePrefix(env, "proxies:");
+      return jsonResponse({ ok: true, deleted: d1 + d2, scope: "cache:all" });
+    }
+    const prefix = portalCachePrefix(portalKey);
     const deleted = await cacheDeletePrefix(env, prefix);
-    return jsonResponse({ ok: true, deleted, scope: prefix || "all" });
+    return jsonResponse({ ok: true, deleted, scope: prefix });
   }
 
   // Portal status API
