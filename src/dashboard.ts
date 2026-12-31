@@ -708,6 +708,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           <input id="vodSearch" placeholder="Search movies..." />
           <select id="vodCategory"><option value="*">All Categories</option></select>
           <button id="vodLoadBtn" class="btn-primary btn-sm">Search VOD</button>
+          <button id="vodCopyM3uBtn" class="btn-sm" title="Copy M3U playlist URL for selected category">Copy Category M3U</button>
           <button id="vodPrevBtn" class="btn-sm">← Prev</button>
           <span class="pill" id="vodPagePill">Page 1</span>
           <button id="vodNextBtn" class="btn-sm">Next →</button>
@@ -1213,6 +1214,20 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       return window.Hls;
     }
 
+    function buildCatchupPlayUrl(streamId, utcSec, durationSec, epgId, channelId) {
+      const u = new URL("/catchup/" + encodeURIComponent(streamId) + ".m3u8", window.location.origin);
+      if (state.portalId) u.searchParams.set("portal", state.portalId);
+      if (state.apiKey) u.searchParams.set("key", state.apiKey);
+      if (channelId) u.searchParams.set("ch_id", String(channelId));
+      u.searchParams.set("utc", String(Math.floor(utcSec)));
+      u.searchParams.set("lutc", String(Math.floor(Date.now() / 1000)));
+      u.searchParams.set("duration", String(Math.max(60, Math.floor(durationSec || 3600))));
+      if (epgId) u.searchParams.set("epg_id", String(epgId));
+      if ($("bStreamMode").value === "proxy") u.searchParams.set("mode", "proxy");
+      if ($("bProxy").value) u.searchParams.set("proxy", $("bProxy").value);
+      return u.toString();
+    }
+
     async function playInBrowser(rawUrl, title, isLive) {
       const u = new URL(rawUrl, window.location.origin);
       u.searchParams.set("mode", "proxy");
@@ -1220,10 +1235,25 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       openModal(
         "▶ " + (title || "Player"),
         '<video id="nexusVideo" controls autoplay playsinline style="width:100%;max-height:65vh;border-radius:10px;background:#000;"></video>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px;">' +
+          '<button type="button" class="btn-sm" id="pBack30">-30s</button>' +
+          '<button type="button" class="btn-sm" id="pFwd30">+30s</button>' +
+          '<select id="pSpeed" style="padding:4px 8px;border-radius:8px;font-size:0.74rem;background:#0f172a;color:var(--text);border:1px solid var(--border);">' +
+            '<option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option>' +
+          '</select>' +
+          '<button type="button" class="btn-sm" id="pCopyRaw">Copy Direct URL</button>' +
+        '</div>' +
         '<div id="playerStatus" style="margin-top:8px;font-family:var(--mono);font-size:0.75rem;color:var(--muted);">Connecting via Worker stream proxy...</div>'
       );
       const video = $("nexusVideo");
       const statusEl = $("playerStatus");
+      $("pBack30").onclick = () => { try { video.currentTime = Math.max(0, video.currentTime - 30); } catch {} };
+      $("pFwd30").onclick = () => { try { video.currentTime = video.currentTime + 30; } catch {} };
+      $("pSpeed").onchange = (e) => { try { video.playbackRate = Number(e.target.value) || 1; } catch {} };
+      $("pCopyRaw").onclick = async () => {
+        await navigator.clipboard.writeText(rawUrl);
+        toast("Direct stream URL copied for VLC / OTT Navigator!");
+      };
       try {
         if (isLive || playUrl.includes(".m3u8")) {
           if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -1234,7 +1264,9 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           }
           const Hls = await loadHlsJs();
           if (Hls && Hls.isSupported()) {
-            activeHls = new Hls({ enableWorker: true });
+            let networkRetries = 0;
+            let mediaRetries = 0;
+            activeHls = new Hls({ enableWorker: true, maxBufferLength: 30 });
             activeHls.loadSource(playUrl);
             activeHls.attachMedia(video);
             activeHls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -1242,16 +1274,27 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
               video.play().catch(() => {});
             });
             activeHls.on(Hls.Events.ERROR, (_ev, data) => {
-              if (data?.fatal) {
-                statusEl.textContent = "HLS error (" + (data.details || data.type) + ") — try VLC / OTT Navigator or toggle Stream Mode.";
+              if (!data?.fatal) return;
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+                networkRetries += 1;
+                statusEl.textContent = "Network hiccup — recovering (" + networkRetries + "/2)...";
+                activeHls.startLoad();
+                return;
               }
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+                mediaRetries += 1;
+                statusEl.textContent = "Media decode glitch — recovering (" + mediaRetries + "/2)...";
+                activeHls.recoverMediaError();
+                return;
+              }
+              statusEl.textContent = "HLS error (" + (data.details || data.type) + ") — copy Direct URL for VLC / OTT Navigator or toggle Stream Mode.";
             });
             return;
           }
         }
         video.src = playUrl;
         video.onerror = () => {
-          statusEl.textContent = "Browser codec/stream error — copy URL and open in VLC or OTT Navigator.";
+          statusEl.textContent = "Browser codec/stream error — copy Direct URL and open in VLC or OTT Navigator.";
         };
         await video.play().catch(() => {});
         statusEl.textContent = "Playing direct MP4/MKV via Worker proxy";
@@ -1260,7 +1303,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       }
     }
 
-    async function showEpg(channelId, name) {
+    async function showEpg(channelId, name, streamId, hasArchive) {
       openModal("EPG • " + name, '<div class="empty">Loading program guide...</div>');
       try {
         const data = await apiFetch("/api/epg", { ch_id: channelId });
@@ -1269,13 +1312,38 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           $("modalBody").innerHTML = '<div class="empty">No EPG data returned by portal.</div>';
           return;
         }
-        $("modalBody").innerHTML = programs.map((p) =>
-          '<div style="padding:10px 0;border-bottom:1px solid rgba(148,163,184,0.14);">' +
-            '<div style="font-family:var(--mono);font-size:0.75rem;color:var(--cyan);">' + escapeHtml((p.time || "") + " → " + (p.time_to || "")) + '</div>' +
-            '<div style="font-weight:700;">' + escapeHtml(p.name || "Untitled") + '</div>' +
-            (p.descr ? '<div style="font-size:0.8rem;color:var(--muted);">' + escapeHtml(p.descr) + '</div>' : "") +
-          '</div>'
-        ).join("");
+        const nowSec = Math.floor(Date.now() / 1000);
+        const resolvedStream = streamId || channelId;
+        const shiftBar = hasArchive
+          ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border);">' +
+              '<span style="font-family:var(--mono);font-size:0.74rem;color:var(--muted);align-self:center;">Quick Catchup:</span>' +
+              [1, 2, 6, 12, 24].map((hrs) => {
+                const cu = buildCatchupPlayUrl(resolvedStream, nowSec - hrs * 3600, 3600, "", channelId);
+                return '<button type="button" class="btn-sm" data-play="' + escapeHtml(cu) + '" data-play-title="' + escapeHtml(name + " (-" + hrs + "h)") + '" data-play-live="1">-' + hrs + 'h</button>';
+              }).join("") +
+            '</div>'
+          : "";
+        $("modalBody").innerHTML = shiftBar + programs.map((p) => {
+          const st = Number(p.start_timestamp || 0);
+          const en = Number(p.stop_timestamp || 0);
+          const dur = Number(p.duration || (en > st ? en - st : 3600)) || 3600;
+          const isPast = st > 0 && st < nowSec && (hasArchive || String(p.mark_archive) === "1");
+          const epgId = p.id || (p.real_id !== undefined ? String(p.real_id) : "");
+          const cuUrl = isPast ? buildCatchupPlayUrl(resolvedStream, st, dur, epgId, channelId) : "";
+          return '<div style="padding:10px 0;border-bottom:1px solid rgba(148,163,184,0.14);display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">' +
+            '<div style="flex:1;min-width:0;">' +
+              '<div style="font-family:var(--mono);font-size:0.75rem;color:var(--cyan);">' + escapeHtml((p.time || "") + " → " + (p.time_to || "")) + (isPast ? ' <span class="badge green">ARCHIVE</span>' : "") + '</div>' +
+              '<div style="font-weight:700;">' + escapeHtml(p.name || "Untitled") + '</div>' +
+              (p.descr ? '<div style="font-size:0.8rem;color:var(--muted);">' + escapeHtml(p.descr) + '</div>' : "") +
+            '</div>' +
+            (cuUrl
+              ? '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+                  '<button class="btn-sm btn-primary" data-play="' + escapeHtml(cuUrl) + '" data-play-title="' + escapeHtml(name + " • " + (p.name || "Catchup")) + '" data-play-live="1">▶ Catchup</button>' +
+                  '<button class="btn-sm" data-copy="' + escapeHtml(cuUrl) + '">Copy</button>' +
+                '</div>'
+              : "") +
+          '</div>';
+        }).join("");
       } catch (err) {
         $("modalBody").innerHTML = '<div class="empty">' + escapeHtml(err.message) + '</div>';
       }
@@ -1916,6 +1984,15 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         ["live", "vod", "series", "proxies", "hits"].forEach((t) => {
           $("tab-" + t).classList.toggle("hidden", t !== tab);
         });
+        const pKey = state.portalId || "__default__";
+        if (tab === "vod" && $("vodGrid").getAttribute("data-loaded-portal") !== pKey) {
+          $("vodGrid").setAttribute("data-loaded-portal", pKey);
+          loadVod("vod", 1);
+        }
+        if (tab === "series" && $("seriesGrid").getAttribute("data-loaded-portal") !== pKey) {
+          $("seriesGrid").setAttribute("data-loaded-portal", pKey);
+          loadVod("series", 1);
+        }
         if (tab === "proxies" && $("proxyTableBody").querySelectorAll("tr").length <= 1) {
           loadProxies(false);
         }
@@ -1949,6 +2026,10 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
 
     $("portalSelect").addEventListener("change", () => {
       state.portalId = $("portalSelect").value;
+      state.vodPage = 1;
+      state.seriesPage = 1;
+      $("vodGrid").removeAttribute("data-loaded-portal");
+      $("seriesGrid").removeAttribute("data-loaded-portal");
       updateBuilderUrl();
       loadStatusAndChannels(false);
     });
@@ -1984,14 +2065,28 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
     $("refreshLiveBtn").addEventListener("click", () => loadStatusAndChannels(true));
 
     $("vodLoadBtn").addEventListener("click", () => loadVod("vod", 1));
+    $("vodCopyM3uBtn").addEventListener("click", async () => {
+      const cat = $("vodCategory").value || "*";
+      const u = new URL("/vod.m3u8", window.location.origin);
+      if (state.portalId) u.searchParams.set("portal", state.portalId);
+      if (state.apiKey) u.searchParams.set("key", state.apiKey);
+      if (cat && cat !== "*") u.searchParams.set("category", cat);
+      const q = $("vodSearch").value.trim();
+      if (q) u.searchParams.set("search", q);
+      u.searchParams.set("pages", "8");
+      if ($("bStreamMode").value === "proxy") u.searchParams.set("stream_mode", "proxy");
+      if ($("bProxy").value) u.searchParams.set("proxy", $("bProxy").value);
+      await navigator.clipboard.writeText(u.toString());
+      toast("VOD Category M3U URL copied!");
+    });
     $("vodCategory").addEventListener("change", () => loadVod("vod", 1));
-    $("vodPrevBtn").addEventListener("click", () => loadVod("vod", Math.max(1, state.vodPage - 1)));
-    $("vodNextBtn").addEventListener("click", () => loadVod("vod", state.vodPage + 1));
+    $("vodPrevBtn").addEventListener("click", () => loadVod("vod", Math.max(1, state.vodPage - 4)));
+    $("vodNextBtn").addEventListener("click", () => loadVod("vod", state.vodPage + 4));
 
     $("seriesLoadBtn").addEventListener("click", () => loadVod("series", 1));
     $("seriesCategory").addEventListener("change", () => loadVod("series", 1));
-    $("seriesPrevBtn").addEventListener("click", () => loadVod("series", Math.max(1, state.seriesPage - 1)));
-    $("seriesNextBtn").addEventListener("click", () => loadVod("series", state.seriesPage + 1));
+    $("seriesPrevBtn").addEventListener("click", () => loadVod("series", Math.max(1, state.seriesPage - 4)));
+    $("seriesNextBtn").addEventListener("click", () => loadVod("series", state.seriesPage + 4));
 
     $("proxyRefreshBtn").addEventListener("click", () => loadProxies(true));
     $("proxyScanAllBtn").addEventListener("click", runProxyScanAll);
@@ -2041,17 +2136,21 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         }
         const rows = reports.map((r) => {
           const chTxt = (r.channels?.total || 0) + " ch (" + (r.channels?.archiveEnabled || 0) + " archive)";
-          const epgTxt = r.epg?.working ? ("OK (" + r.epg.sampleCount + ", " + r.epg.pastShowsCount + " past)") : "None";
-          const vodTxt = r.vod?.working ? ("OK (" + r.vod.categories + " cats, ~" + r.vod.totalItems + " items)") : "None";
-          const serTxt = r.series?.working ? ("OK (" + r.series.categories + " cats)") : "None";
-          const cuTxt = r.catchup?.mode && r.catchup.mode !== "none" ? r.catchup.mode : "None";
+          const epgTxt = r.epg?.working ? ("OK (" + r.epg.sampleCount + ", " + r.epg.pastShowsCount + " past)") : (r.epgError ? "ERR" : "None");
+          const vodTxt = r.vod?.working ? ("OK (" + r.vod.categories + " cats, ~" + r.vod.totalItems + " items)") : (r.vodError ? "ERR" : "None");
+          const serTxt = r.series?.working ? ("OK (" + r.series.categories + " cats)") : (r.seriesError ? "ERR" : "None");
+          const cuTxt = r.catchup?.mode && r.catchup.mode !== "none" ? r.catchup.mode : (r.catchupError ? "ERR" : "None");
+          const errList = [r.error, r.channelsError, r.vodError, r.seriesError, r.epgError, r.catchupError].filter(Boolean);
+          const errHtml = errList.length > 0
+            ? "<br><span style='font-size:0.68rem;color:var(--rose);'>" + escapeHtml(errList.join(" | ").slice(0, 140)) + "</span>"
+            : "";
           return "<tr>" +
-            "<td><strong>" + escapeHtml(r.portalName || r.portalId) + "</strong><br><span style='font-size:0.72rem;color:var(--muted)'>" + escapeHtml(r.host) + "</span></td>" +
+            "<td><strong>" + escapeHtml(r.portalName || r.portalId) + "</strong><br><span style='font-size:0.72rem;color:var(--muted)'>" + escapeHtml(r.host) + "</span>" + errHtml + "</td>" +
             "<td>" + escapeHtml(chTxt) + "</td>" +
             "<td><span class='badge " + (r.epg?.working ? "green" : "amber") + "'>" + escapeHtml(epgTxt) + "</span></td>" +
             "<td><span class='badge " + (r.vod?.working ? "green" : "amber") + "'>" + escapeHtml(vodTxt) + "</span></td>" +
             "<td>" + escapeHtml(serTxt) + "</td>" +
-            "<td><span class='badge " + (cuTxt !== "None" ? "green" : "amber") + "'>" + escapeHtml(cuTxt) + "</span></td>" +
+            "<td><span class='badge " + (cuTxt !== "None" && cuTxt !== "ERR" ? "green" : "amber") + "'>" + escapeHtml(cuTxt) + "</span></td>" +
           "</tr>";
         }).join("");
         $("modalBody").innerHTML =

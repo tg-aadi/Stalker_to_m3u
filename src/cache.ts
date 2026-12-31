@@ -6,7 +6,7 @@ export interface CacheResult<T> {
 }
 
 const L1_MAX_ENTRIES = 200;
-const l1Cache = new Map<string, { value: unknown; expiresAt: number }>();
+const l1Cache = new Map<string, { json: string; expiresAt: number }>();
 
 function l1Get<T>(key: string): T | null {
   const entry = l1Cache.get(key);
@@ -15,18 +15,36 @@ function l1Get<T>(key: string): T | null {
     l1Cache.delete(key);
     return null;
   }
-  return entry.value as T;
+  try {
+    return JSON.parse(entry.json) as T;
+  } catch {
+    l1Cache.delete(key);
+    return null;
+  }
 }
 
 function l1Set<T>(key: string, value: T, ttlSeconds: number): void {
   if (ttlSeconds <= 0) return;
-  if (l1Cache.size >= L1_MAX_ENTRIES) {
+  let json: string;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    return;
+  }
+  // Skip caching huge blobs (>2 MB) in isolate RAM to keep memory pressure low
+  if (json.length > 2 * 1024 * 1024) {
+    l1Cache.delete(key);
+    return;
+  }
+  if (l1Cache.has(key)) {
+    l1Cache.delete(key);
+  } else if (l1Cache.size >= L1_MAX_ENTRIES) {
     const oldestKey = l1Cache.keys().next().value;
     if (oldestKey !== undefined) l1Cache.delete(oldestKey);
   }
-  // Keep L1 slightly shorter than KV (max 180s) so multi-isolate updates stay fresh
-  const l1TtlMs = Math.min(ttlSeconds, 180) * 1000;
-  l1Cache.set(key, { value, expiresAt: Date.now() + l1TtlMs });
+  // Keep L1 shorter than KV (max 120s) so multi-isolate updates stay fresh
+  const l1TtlMs = Math.min(ttlSeconds, 120) * 1000;
+  l1Cache.set(key, { json, expiresAt: Date.now() + l1TtlMs });
 }
 
 function getKv(env: AppEnv): KVNamespace | null {
@@ -42,7 +60,7 @@ export async function cacheGetJson<T>(env: AppEnv, key: string): Promise<T | nul
   try {
     const raw = await kv.get(key, "json");
     if (raw !== null && raw !== undefined) {
-      l1Set(key, raw, 120);
+      l1Set(key, raw, 90);
     }
     return (raw as T | null) ?? null;
   } catch {

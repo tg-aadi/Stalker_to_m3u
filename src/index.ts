@@ -46,6 +46,7 @@ import {
   handleXtreamGetM3u,
   handleXtreamPlayerApi,
   lookupXtreamCmd,
+  lookupXtreamLiveMeta,
   resolveXtreamCredentials,
 } from "./xtream";
 import type {
@@ -156,6 +157,12 @@ async function runWithFreshSession<T>(
   }
 }
 
+function getPortalRefererHeader(portal: PortalConfig): string {
+  return portal.apiPath && !portal.apiPath.startsWith("/stalker_portal/")
+    ? `${portal.protocol}://${portal.host}/c/`
+    : `${portal.protocol}://${portal.host}/stalker_portal/c/`;
+}
+
 async function handleVodOrLiveStream(
   request: Request,
   env: AppEnv,
@@ -216,7 +223,7 @@ async function handleVodOrLiveStream(
   if (streamMode === "proxy") {
     return proxyMediaStream(env, ctx, request, streamUrl, {
       userAgent: customUa,
-      referer: `${portal.protocol}://${portal.host}/stalker_portal/c/`,
+      referer: getPortalRefererHeader(portal),
       proxyOpts,
       passthroughParams: getPassthroughParams(url),
       logger,
@@ -258,35 +265,44 @@ async function handleCatchupStream(
   portal: PortalConfig,
   portalKey: string,
   logger: ReturnType<typeof createRequestLogger>,
-  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string }
+  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string; chId?: string }
 ): Promise<Response> {
   const proxyOpts = resolveProxyOptions(env, url, portal);
   const customUa = url.searchParams.get("ua") || portal.userAgent;
   const modeParam = (url.searchParams.get("mode") || url.searchParams.get("stream_mode") || "").toLowerCase();
   const streamMode = modeParam === "proxy" ? "proxy" : modeParam === "redirect" ? "redirect" : env.DEFAULT_STREAM_MODE === "proxy" ? "proxy" : "redirect";
-  const referer = portal.apiPath && !portal.apiPath.startsWith("/stalker_portal/")
-    ? `${portal.protocol}://${portal.host}/c/`
-    : `${portal.protocol}://${portal.host}/stalker_portal/c/`;
+  const referer = getPortalRefererHeader(portal);
 
   let session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, false, logger);
 
-  // Best-effort channel lookup so EPG ch_id and cmd match even if streamId != id
+  // Fast path: use ?ch_id= directly to avoid downloading 10k-15k channels on every catchup click
   let resolvedIdOrCmd = opts.idOrCmd;
-  let resolvedChannelId = opts.idOrCmd;
-  try {
-    const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger);
-    const chMatch = bundle.channels.find((c) => c.streamId === opts.idOrCmd || c.id === opts.idOrCmd);
-    if (chMatch) {
-      resolvedChannelId = chMatch.id;
-      if (chMatch.cmd) resolvedIdOrCmd = chMatch.cmd;
+  let resolvedChannelId = opts.chId || "";
+  if (!resolvedChannelId || (!opts.epgId && !resolvedIdOrCmd.includes("://"))) {
+    try {
+      const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger);
+      const chMatch = bundle.channels.find(
+        (c) => (resolvedChannelId && c.id === resolvedChannelId) || c.streamId === opts.idOrCmd || c.id === opts.idOrCmd
+      );
+      if (chMatch) {
+        resolvedChannelId = chMatch.id;
+        if (chMatch.cmd) resolvedIdOrCmd = chMatch.cmd;
+      }
+    } catch {
+      // Non-fatal: proceed with provided IDs
     }
-  } catch {
-    // Non-fatal: proceed with opts.idOrCmd
   }
+  if (!resolvedChannelId) resolvedChannelId = opts.idOrCmd;
 
   let candidates: string[] = [];
   let lastLinkErr = "";
-  const catchupOpts = { ...opts, idOrCmd: resolvedIdOrCmd, channelId: resolvedChannelId, portalKey };
+  const catchupOpts = {
+    ...opts,
+    idOrCmd: resolvedIdOrCmd,
+    channelId: resolvedChannelId,
+    portalKey,
+    skipLiveFallback: streamMode !== "proxy",
+  };
   try {
     candidates = await createCatchupStreamCandidates(env, ctx, portal, session.token, proxyOpts, catchupOpts, logger);
   } catch (err) {
@@ -328,7 +344,11 @@ async function handleCatchupStream(
         logger,
       });
       if (resp.ok || resp.status === 206) {
-        return resp;
+        const ct = (resp.headers.get("Content-Type") || "").toLowerCase();
+        // Skip HTTP 200 HTML error pages so fallback candidates can run
+        if (!ct.includes("text/html")) {
+          return resp;
+        }
       }
       logger.warn("catchup_proxy_candidate_failed", { status: resp.status, url: candidateUrl.slice(0, 120) });
       if (lastResp) {
@@ -339,9 +359,12 @@ async function handleCatchupStream(
     if (lastResp) return lastResp;
   }
 
+  // Redirect mode: return 302 immediately for authoritative tv_archive URLs (e.g. contains ch_id=/real_id=/archive-/play_token=).
+  // Probing via Cloudflare Workers causes timeouts when upstreams block CF IPs or require the player's IP.
   let redirectTarget = validCandidates[0];
-  if (validCandidates.length > 1) {
-    for (const candidateUrl of validCandidates.slice(0, 3)) {
+  const looksAuthoritative = /\/archive-|\/timeshift\/|real_id=|play_token=/i.test(redirectTarget);
+  if (!looksAuthoritative && validCandidates.length > 1 && proxyOpts.mode !== "proxy_only") {
+    for (const candidateUrl of validCandidates.slice(0, 2)) {
       try {
         const probeRes = await proxyFetch(
           env,
@@ -351,13 +374,12 @@ async function handleCatchupStream(
             method: "GET",
             headers: {
               "User-Agent": customUa,
-              Referer: referer,
               Range: "bytes=0-1",
             },
             redirect: "follow",
-            signal: AbortSignal.timeout(3000),
+            signal: AbortSignal.timeout(2500),
           },
-          proxyOpts,
+          { ...proxyOpts, mode: "direct_only", enabled: false, fallbackDirect: false },
           logger
         );
         try { await probeRes.response.body?.cancel(); } catch {}
@@ -455,10 +477,10 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     }
     const xtPortalKey = await getPortalCacheKey(auth.portal);
     if (xtType === "live") {
-      const mapped = await lookupXtreamCmd(env, xtPortalKey, "live", xtId);
+      const liveMeta = await lookupXtreamLiveMeta(env, xtPortalKey, xtId);
       return handleVodOrLiveStream(request, env, ctx, url, auth.portal, xtPortalKey, logger, {
         kind: "itv",
-        idOrCmd: mapped || xtId,
+        idOrCmd: liveMeta?.cmd || liveMeta?.streamId || xtId,
       });
     }
     if (xtType === "movie") {
@@ -501,11 +523,12 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     if (!auth.portal) return jsonResponse({ error: "No Stalker-Portal configured" }, 400);
 
     const xtPortalKey = await getPortalCacheKey(auth.portal);
-    const mapped = await lookupXtreamCmd(env, xtPortalKey, "live", rawStream);
+    const liveMeta = await lookupXtreamLiveMeta(env, xtPortalKey, rawStream);
     const utc = parseCatchupStartSeconds(rawStart) || Math.floor(Date.now() / 1000) - 3600;
     const durationMin = Math.max(1, Number.parseInt(rawDuration, 10) || 60);
     return handleCatchupStream(request, env, ctx, url, auth.portal, xtPortalKey, logger, {
-      idOrCmd: mapped || rawStream,
+      idOrCmd: liveMeta?.cmd || liveMeta?.streamId || rawStream,
+      chId: liveMeta?.id || undefined,
       utc,
       lutc: Math.floor(Date.now() / 1000),
       duration: durationMin * 60,
@@ -1130,7 +1153,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     const segPortal = segResolved.portal;
     const proxyOpts = resolveProxyOptions(env, url, segPortal);
     const ua = url.searchParams.get("ua") || segPortal?.userAgent || env.DEFAULT_USER_AGENT || "VLC/3.0.20 LibVLC/3.0.20";
-    const referer = segPortal ? `${segPortal.protocol}://${segPortal.host}/stalker_portal/c/` : undefined;
+    const referer = segPortal ? getPortalRefererHeader(segPortal) : undefined;
     return proxyMediaStream(env, ctx, request, targetUrl, {
       userAgent: ua,
       referer,
@@ -1422,12 +1445,14 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     const lutc = parseCatchupStartSeconds(url.searchParams.get("lutc")) || Math.floor(Date.now() / 1000);
     const duration = Number.parseInt(url.searchParams.get("duration") || "3600", 10) || 3600;
     const epgId = url.searchParams.get("epg_id")?.trim() || undefined;
+    const chId = url.searchParams.get("ch_id")?.trim() || undefined;
     return handleCatchupStream(request, env, ctx, url, portal, portalKey, logger, {
       idOrCmd: idParam,
       utc,
       lutc,
       duration,
       epgId,
+      chId,
     });
   }
 

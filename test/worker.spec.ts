@@ -12,8 +12,14 @@ import {
   parseHttpResponseHead,
   parseTextProxyList,
 } from "../src/proxy";
-import { buildCatchupUrlCandidates, buildCatchupUrlFromLive } from "../src/stalker";
-import { isAllowedUpstreamUrl, rewriteHlsManifest } from "../src/stream";
+import {
+  analyzePortalFeatures,
+  buildCatchupUrlCandidates,
+  buildCatchupUrlFromLive,
+  invalidateSession,
+} from "../src/stalker";
+import { isAllowedUpstreamUrl, proxyMediaStream, rewriteHlsManifest } from "../src/stream";
+import { lookupXtreamLiveMeta, saveXtreamCmdMap } from "../src/xtream";
 import type { AppEnv, Channel, PortalConfig } from "../src/types";
 
 const samplePortal: PortalConfig = {
@@ -574,14 +580,28 @@ describe("Workers runtime KV & HTTP endpoints", () => {
     });
     expect(m3u).toContain('catchup="default"');
     expect(m3u).toContain('catchup-days="7"');
-    expect(m3u).toContain("https://worker.example.com/catchup/101.m3u8?portal=demo&mode=proxy&utc={utc}&lutc={lutc}&duration={duration}");
+    expect(m3u).toContain("https://worker.example.com/catchup/101.m3u8?portal=demo&mode=proxy&utc={utc}&lutc={lutc}&duration={duration}&ch_id=1");
+
+    const hoursChannel: Channel = { ...sampleChannels[0], archiveDuration: 72 };
+    const m3uHours = generateM3U({
+      origin: "https://worker.example.com",
+      portal: samplePortal,
+      profile: {},
+      accountInfo: {},
+      clientIp: "1.1.1.1",
+      channels: [hoursChannel],
+      options: { type: "live", streamMode: "redirect", portalId: "demo", includeInfo: false },
+    });
+    expect(m3uHours).toContain('catchup-days="3"');
 
     const cu = buildCatchupUrlFromLive("https://cdn.example.com/live/101/index.m3u8?token=abc", 1700000000, 1700003600, 1800);
     expect(cu).toContain("token=abc");
     expect(cu).toContain("/timeshift_abs-1700000000.m3u8");
 
     const flussonicAll = buildCatchupUrlCandidates("https://cdn.example.com/live/101/index.m3u8?token=abc", 1700000000, 1700003600, 1800);
-    expect(flussonicAll.length).toBeGreaterThanOrEqual(4);
+    expect(flussonicAll.length).toBeGreaterThanOrEqual(6);
+    expect(flussonicAll.some((u) => u.includes("/archive-1700000000-1800.m3u8") && u.includes("token=abc"))).toBe(true);
+    expect(flussonicAll.some((u) => u.includes("/mono-1700000000-1800.m3u8") && u.includes("token=abc"))).toBe(true);
     expect(flussonicAll.some((u) => u.includes("/index-1700000000-1800.m3u8"))).toBe(true);
     expect(flussonicAll.some((u) => u.includes("utc=1700000000"))).toBe(true);
 
@@ -604,5 +624,159 @@ describe("Workers runtime KV & HTTP endpoints", () => {
     expect(await cacheGetJson(appEnv, "portal:abc:epg:1")).toEqual([{ name: "Show" }]);
     await cacheDeletePrefix(appEnv, "portal:abc:");
     expect(await cacheGetJson(appEnv, "portal:abc:epg:1")).toBeNull();
+  });
+
+  it("isolates L1 cache mutations and clears session:pin:* in invalidateSession", async () => {
+    const appEnv = env as unknown as AppEnv;
+    await cachePutJson(appEnv, "portal:mut:obj", { list: ["a"] }, 120);
+    const first = await cacheGetJson<{ list: string[] }>(appEnv, "portal:mut:obj");
+    first?.list.push("corrupted");
+    const second = await cacheGetJson<{ list: string[] }>(appEnv, "portal:mut:obj");
+    expect(second?.list).toEqual(["a"]);
+
+    await cachePutJson(appEnv, "portal:sess1:session:pin:http:1.2.3.4:8080", { token: "t1" }, 120);
+    await cachePutJson(appEnv, "portal:sess1:session:direct", { token: "t2" }, 120);
+    await invalidateSession(appEnv, "sess1");
+    expect(await cacheGetJson(appEnv, "portal:sess1:session:pin:http:1.2.3.4:8080")).toBeNull();
+    expect(await cacheGetJson(appEnv, "portal:sess1:session:direct")).toBeNull();
+  });
+
+  it("supports backwards-compatible lookupXtreamLiveMeta for legacy string and structured JSON entries", async () => {
+    const appEnv = env as unknown as AppEnv;
+    await saveXtreamCmdMap(appEnv, null, "xtest", "live", {
+      "10": "ffmpeg http://localhost/ch/23318_",
+      "20": JSON.stringify({ id: "8", streamId: "2152", cmd: "ffrt http://localhost/ch/2152" }),
+    });
+    expect(await lookupXtreamLiveMeta(appEnv, "xtest", "10")).toEqual({
+      id: "10",
+      streamId: "23318_",
+      cmd: "ffmpeg http://localhost/ch/23318_",
+    });
+    expect(await lookupXtreamLiveMeta(appEnv, "xtest", "20")).toEqual({
+      id: "8",
+      streamId: "2152",
+      cmd: "ffrt http://localhost/ch/2152",
+    });
+  });
+
+  it("retries without Referer on HTTP 401 and converts HTTP 530 into descriptive 502 JSON", async () => {
+    const appEnv = env as unknown as AppEnv;
+    const origFetch = globalThis.fetch;
+    try {
+      const seenReferers: Array<string | null> = [];
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const hdrs = new Headers(init?.headers);
+        const ref = hdrs.get("Referer");
+        seenReferers.push(ref);
+        if (ref) return new Response("Unauthorized", { status: 401 });
+        return new Response("OK-STREAM", { status: 200, headers: { "Content-Type": "video/mp2t" } });
+      };
+      const okResp = await proxyMediaStream(
+        appEnv,
+        { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext,
+        new Request("https://worker.example.com/101.m3u8"),
+        "https://cdn.example.com/live/101.ts",
+        {
+          userAgent: "MAG250",
+          referer: "http://portal.example.com/c/",
+          proxyOpts: {
+            enabled: false,
+            mode: "direct_only",
+            apiUrl: "https://example.com",
+            protocol: "http",
+            country: "IN",
+            minUptime: 0,
+            maxAttempts: 1,
+            timeoutMs: 3000,
+            cacheTtl: 60,
+            fallbackDirect: false,
+          },
+          passthroughParams: {},
+        }
+      );
+      expect(okResp.status).toBe(200);
+      expect(seenReferers).toEqual(["http://portal.example.com/c/", null]);
+
+      globalThis.fetch = async () =>
+        new Response("error code: 1016", {
+          status: 530,
+          headers: { "Content-Type": "text/plain", "Content-Length": "16" },
+        });
+      const errResp = await proxyMediaStream(
+        appEnv,
+        { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext,
+        new Request("https://worker.example.com/101.m3u8"),
+        "https://bad_host.example.com/live/101.m3u8",
+        {
+          userAgent: "MAG250",
+          proxyOpts: {
+            enabled: false,
+            mode: "direct_only",
+            apiUrl: "https://example.com",
+            protocol: "http",
+            country: "IN",
+            minUptime: 0,
+            maxAttempts: 1,
+            timeoutMs: 3000,
+            cacheTtl: 60,
+            fallbackDirect: false,
+          },
+          passthroughParams: {},
+        }
+      );
+      expect(errResp.status).toBe(502);
+      const errJson = (await errResp.json()) as { error: string };
+      expect(errJson.error).toContain("HTTP 530");
+      expect(errJson.error).toContain("1016");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("reports per-step errors in analyzePortalFeatures instead of silently swallowing failures", async () => {
+    const appEnv = env as unknown as AppEnv;
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes("action=handshake")) {
+          return new Response(JSON.stringify({ js: { token: "tok123" } }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (u.includes("action=get_profile") || u.includes("action=get_main_info")) {
+          return new Response(JSON.stringify({ js: {} }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Forbidden", { status: 403, statusText: "Forbidden" });
+      };
+      const report = await analyzePortalFeatures(
+        appEnv,
+        null,
+        { ...samplePortal, id: "err-portal", apiPath: "/portal.php", skipSecondHandshake: true },
+        "err-portal-key",
+        {
+          enabled: false,
+          mode: "direct_only",
+          apiUrl: "https://example.com",
+          protocol: "http",
+          country: "IN",
+          minUptime: 0,
+          maxAttempts: 1,
+          timeoutMs: 3000,
+          cacheTtl: 60,
+          fallbackDirect: false,
+        }
+      );
+      expect(report.ok).toBe(false);
+      expect(report.channelsError).toContain("403");
+      expect(report.vodError).toContain("403");
+      expect(report.seriesError).toContain("403");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

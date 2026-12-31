@@ -10,9 +10,10 @@ import {
   getShortEpg,
   getVodCategories,
   getVodList,
+  invalidateSession,
 } from "./stalker";
 import { withCors } from "./stream";
-import type { AppEnv, PortalConfig, VodItem } from "./types";
+import type { AppEnv, PortalConfig, StalkerSession, VodItem } from "./types";
 
 function xtreamJson(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -21,22 +22,103 @@ function xtreamJson(body: unknown, status = 200): Response {
   });
 }
 
+function utf8ToBase64(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
 function toUnixTimestamp(dateStr?: string): string {
   if (!dateStr) return String(Math.floor(Date.now() / 1000) + 365 * 86400);
-  const parsed = Date.parse(dateStr);
+  const cleaned = dateStr.replace(/\s*\(.*\)\s*$/, "").trim();
+  const dmy = cleaned.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+  const parsed = dmy
+    ? Date.parse(`${dmy[3]}-${dmy[2]}-${dmy[1]}T23:59:59Z`)
+    : Date.parse(cleaned);
   if (Number.isFinite(parsed) && parsed > 0) {
     return String(Math.floor(parsed / 1000));
   }
   return String(Math.floor(Date.now() / 1000) + 365 * 86400);
 }
 
-function toNumericId(raw: string, fallback: number): number {
-  const digits = raw.replace(/\D+/g, "");
-  if (digits) {
-    const n = Number.parseInt(digits.slice(0, 9), 10);
-    if (Number.isFinite(n) && n > 0) return n;
+function stableHashId(raw: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
   }
-  return fallback;
+  return ((hash >>> 0) % 2000000000) + 1;
+}
+
+function allocateNumericId(raw: string, used: Set<number>, fallbackKey: string): number {
+  const digits = raw.replace(/\D+/g, "");
+  let candidate = 0;
+  if (digits && digits.length <= 9) {
+    const n = Number.parseInt(digits, 10);
+    if (Number.isFinite(n) && n > 0) candidate = n;
+  }
+  if (!candidate) {
+    candidate = stableHashId(fallbackKey || raw);
+  }
+  while (used.has(candidate)) {
+    candidate = candidate >= 2147483000 ? 1 : candidate + 1;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
+function normalizeArchiveDays(rawDuration?: number): number {
+  if (!rawDuration || rawDuration <= 0) return 7;
+  return rawDuration >= 24 ? Math.max(1, Math.min(30, Math.round(rawDuration / 24))) : Math.min(30, rawDuration);
+}
+
+function safeRating5(raw?: string): number {
+  if (!raw) return 0;
+  const n = Number.parseFloat(String(raw));
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(5, Math.round((n / 2) * 10) / 10);
+}
+
+function isAuthError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /authorization failed|access denied|HTTP\s+(401|403)|invalid token|expired|non-json body:\s*$/i.test(msg);
+}
+
+async function runXtreamWithSession<T>(
+  env: AppEnv,
+  ctx: ExecutionContext,
+  portal: PortalConfig,
+  portalKey: string,
+  proxyOpts: ReturnType<typeof resolveProxyOptions>,
+  logger: RequestLogger,
+  fn: (session: StalkerSession) => Promise<T>
+): Promise<{ session: StalkerSession; result: T }> {
+  let session = await getSession(env, ctx, portal, portalKey, proxyOpts, false, logger);
+  try {
+    const result = await fn(session);
+    return { session, result };
+  } catch (err) {
+    if (session.cached && isAuthError(err)) {
+      logger.warn("xtream_session_rejected_retrying_fresh", {
+        portalId: portal.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      await invalidateSession(env, portalKey);
+      session = await getSession(env, ctx, portal, portalKey, proxyOpts, true, logger);
+      const result = await fn(session);
+      return { session, result };
+    }
+    throw err;
+  }
+}
+
+export interface XtreamLiveMeta {
+  id: string;
+  streamId: string;
+  cmd: string;
 }
 
 export async function resolveXtreamCredentials(
@@ -66,7 +148,7 @@ export async function resolveXtreamCredentials(
 
 export async function saveXtreamCmdMap(
   env: AppEnv,
-  ctx: ExecutionContext,
+  ctx: ExecutionContext | null,
   portalKey: string,
   kind: "live" | "vod" | "series" | "ep",
   entries: Record<string, string>
@@ -85,7 +167,11 @@ export async function saveXtreamCmdMap(
   if (!changed) return;
   const merged = { ...existing, ...entries };
   const write = cachePutJson(env, key, merged, 24 * 60 * 60);
-  ctx.waitUntil(write);
+  if (ctx) {
+    ctx.waitUntil(write);
+  } else {
+    await write;
+  }
 }
 
 export async function lookupXtreamCmd(
@@ -97,6 +183,32 @@ export async function lookupXtreamCmd(
   const key = `${portalCachePrefix(portalKey)}xtream:map:${kind}`;
   const map = await cacheGetJson<Record<string, string>>(env, key);
   return map?.[id] || null;
+}
+
+export async function lookupXtreamLiveMeta(
+  env: AppEnv,
+  portalKey: string,
+  id: string
+): Promise<XtreamLiveMeta | null> {
+  const raw = await lookupXtreamCmd(env, portalKey, "live", id);
+  if (!raw) return null;
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<XtreamLiveMeta>;
+      if (parsed.id || parsed.streamId || parsed.cmd) {
+        return {
+          id: String(parsed.id || parsed.streamId || id),
+          streamId: String(parsed.streamId || parsed.id || id),
+          cmd: String(parsed.cmd || parsed.streamId || parsed.id || id),
+        };
+      }
+    } catch {
+      // Fallback to plain string
+    }
+  }
+  const chMatch = raw.match(/\/ch\/([^/?#\s]+)/i);
+  const extractedStreamId = chMatch && chMatch[1] ? chMatch[1] : raw.includes("://") ? id : raw;
+  return { id, streamId: extractedStreamId, cmd: raw };
 }
 
 export async function handleXtreamPlayerApi(
@@ -114,7 +226,7 @@ export async function handleXtreamPlayerApi(
   let vodId = (url.searchParams.get("vod_id") || "").trim();
   let seriesId = (url.searchParams.get("series_id") || "").trim();
   let streamId = (url.searchParams.get("stream_id") || "").trim();
-  let limit = Number.parseInt(url.searchParams.get("limit") || "10", 10) || 10;
+  let limit = Number.parseInt(url.searchParams.get("limit") || "20", 10) || 20;
 
   if (request.method === "POST") {
     const ct = request.headers.get("Content-Type") || "";
@@ -142,9 +254,9 @@ export async function handleXtreamPlayerApi(
   const portal = auth.portal;
   const portalKey = await portalKeyFor(portal);
   const proxyOpts = resolveProxyOptions(env, url, portal);
-  const session = await getSession(env, ctx, portal, portalKey, proxyOpts, false, logger);
 
   if (!action) {
+    const session = await getSession(env, ctx, portal, portalKey, proxyOpts, false, logger);
     let maxOnline = "1";
     if (session.profile.storages && typeof session.profile.storages === "object") {
       const first = Object.values(session.profile.storages)[0];
@@ -171,7 +283,7 @@ export async function handleXtreamPlayerApi(
         https_port: url.protocol === "https:" ? (url.port || "443") : "443",
         server_protocol: url.protocol.replace(":", ""),
         rtmp_port: "80",
-        timezone: "UTC",
+        timezone: portal.timezone || "UTC",
         timestamp_now: nowSec,
         time_now: new Date(nowSec * 1000).toISOString().replace("T", " ").slice(0, 19),
         process: true,
@@ -180,24 +292,31 @@ export async function handleXtreamPlayerApi(
   }
 
   if (action === "get_live_categories") {
-    const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger);
-    const cats = bundle.genres.map((g) => ({
-      category_id: String(g.id),
-      category_name: g.title || "Other",
-      parent_id: 0,
-    }));
+    const { result: bundle } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, (s) =>
+      getChannels(env, ctx, portal, portalKey, s.token, proxyOpts, false, logger)
+    );
+    const cats = bundle.genres
+      .filter((g) => String(g.id) !== "*")
+      .map((g) => ({
+        category_id: String(g.id),
+        category_name: g.title || "Other",
+        parent_id: 0,
+      }));
     return xtreamJson(cats);
   }
 
   if (action === "get_live_streams") {
-    const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger);
+    const { result: bundle } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, (s) =>
+      getChannels(env, ctx, portal, portalKey, s.token, proxyOpts, false, logger)
+    );
     const filtered = categoryId && categoryId !== "*" && categoryId !== "0"
       ? bundle.channels.filter((c) => c.genreId === categoryId)
       : bundle.channels;
     const liveMap: Record<string, string> = {};
+    const usedIds = new Set<number>();
     const streams = filtered.map((ch, idx) => {
-      const sid = toNumericId(ch.streamId || ch.id, idx + 1);
-      liveMap[String(sid)] = ch.streamId;
+      const sid = allocateNumericId(ch.id || ch.streamId, usedIds, `${ch.id}:${ch.streamId}:${idx}`);
+      liveMap[String(sid)] = JSON.stringify({ id: ch.id, streamId: ch.streamId, cmd: ch.cmd || ch.streamId });
       return {
         num: Number(ch.number) || idx + 1,
         name: ch.name,
@@ -210,7 +329,7 @@ export async function handleXtreamPlayerApi(
         custom_sid: "",
         tv_archive: ch.archive ? 1 : 0,
         direct_source: "",
-        tv_archive_duration: ch.archive ? (ch.archiveDuration || 7) : 0,
+        tv_archive_duration: ch.archive ? normalizeArchiveDays(ch.archiveDuration) : 0,
       };
     });
     await saveXtreamCmdMap(env, ctx, portalKey, "live", liveMap);
@@ -218,7 +337,9 @@ export async function handleXtreamPlayerApi(
   }
 
   if (action === "get_vod_categories") {
-    const cats = await getVodCategories(env, ctx, portal, portalKey, session.token, proxyOpts, "vod", false, logger).catch(() => []);
+    const { result: cats } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, (s) =>
+      getVodCategories(env, ctx, portal, portalKey, s.token, proxyOpts, "vod", false, logger).catch(() => [])
+    );
     return xtreamJson(
       cats
         .filter((c) => String(c.id) !== "*")
@@ -231,20 +352,37 @@ export async function handleXtreamPlayerApi(
   }
 
   if (action === "get_vod_streams") {
-    const vodRes = await getVodList(
-      env,
-      ctx,
-      portal,
-      portalKey,
-      session.token,
-      proxyOpts,
-      { type: "vod", category: categoryId || "*", page: 1, pages: 8 },
-      logger
+    const targetCat = categoryId && categoryId !== "0" ? categoryId : "*";
+    const { result: vodRes } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, (s) =>
+      getVodList(
+        env,
+        ctx,
+        portal,
+        portalKey,
+        s.token,
+        proxyOpts,
+        { type: "vod", category: targetCat, page: 1, pages: 8 },
+        logger
+      )
     );
     const vodMap: Record<string, string> = {};
+    const usedIds = new Set<number>();
     const streams = vodRes.items.map((item, idx) => {
-      const sid = toNumericId(item.id, idx + 1);
-      vodMap[String(sid)] = item.cmd || item.id;
+      const sid = allocateNumericId(item.id, usedIds, `vod:${item.id}:${idx}`);
+      vodMap[String(sid)] = JSON.stringify({
+        id: item.id,
+        name: item.name,
+        cmd: item.cmd || item.id,
+        logo: item.logo || "",
+        year: item.year || "",
+        description: item.description || "",
+        director: item.director || "",
+        actors: item.actors || "",
+        genres: item.genres || item.groupTitle || "",
+        rating: item.rating || "",
+        duration: item.duration || "",
+        categoryId: item.categoryId || "0",
+      });
       return {
         num: idx + 1,
         name: item.year ? `${item.name} (${item.year})` : item.name,
@@ -252,7 +390,7 @@ export async function handleXtreamPlayerApi(
         stream_id: sid,
         stream_icon: item.logo || "",
         rating: item.rating || "",
-        rating_5based: item.rating ? Math.min(5, Math.round((Number(item.rating) / 2) * 10) / 10) : 0,
+        rating_5based: safeRating5(item.rating),
         added: "0",
         category_id: item.categoryId || "0",
         container_extension: "mp4",
@@ -265,44 +403,64 @@ export async function handleXtreamPlayerApi(
   }
 
   if (action === "get_vod_info") {
-    const vodRes = await getVodList(
-      env,
-      ctx,
-      portal,
-      portalKey,
-      session.token,
-      proxyOpts,
-      { type: "vod", category: "*", page: 1, pages: 4 },
-      logger
-    );
-    const match = vodRes.items.find((it) => String(toNumericId(it.id, 0)) === vodId || it.id === vodId);
+    const rawMeta = await lookupXtreamCmd(env, portalKey, "vod", vodId);
+    let meta: Partial<VodItem> = {};
+    if (rawMeta?.startsWith("{")) {
+      try {
+        meta = JSON.parse(rawMeta) as Partial<VodItem>;
+      } catch {
+        meta = {};
+      }
+    }
+    if (!meta.name) {
+      const { result: vodRes } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, (s) =>
+        getVodList(
+          env,
+          ctx,
+          portal,
+          portalKey,
+          s.token,
+          proxyOpts,
+          { type: "vod", category: "*", page: 1, pages: 4 },
+          logger
+        )
+      ).catch(() => ({ result: { items: [] as VodItem[] } }));
+      const usedIds = new Set<number>();
+      meta =
+        vodRes.items.find(
+          (it, idx) => String(allocateNumericId(it.id, usedIds, `vod:${it.id}:${idx}`)) === vodId || it.id === vodId
+        ) || {};
+    }
     return xtreamJson({
       info: {
-        movie_image: match?.logo || "",
-        name: match?.name || `Movie ${vodId}`,
-        releasedate: match?.year || "",
-        plot: match?.description || "",
-        director: match?.director || "",
-        actors: match?.actors || "",
-        genre: match?.genres || match?.groupTitle || "",
-        rating: match?.rating || "",
-        duration: match?.duration || "",
+        movie_image: meta.logo || "",
+        name: meta.name || `Movie ${vodId}`,
+        releasedate: meta.year || "",
+        plot: meta.description || "",
+        director: meta.director || "",
+        actors: meta.actors || "",
+        genre: meta.genres || meta.groupTitle || "",
+        rating: meta.rating || "",
+        duration: meta.duration || "",
       },
       movie_data: {
-        stream_id: toNumericId(vodId, 1),
-        name: match?.name || `Movie ${vodId}`,
+        stream_id: Number.parseInt(vodId, 10) || stableHashId(vodId),
+        name: meta.name || `Movie ${vodId}`,
         container_extension: "mp4",
-        category_id: match?.categoryId || "0",
+        category_id: meta.categoryId || "0",
       },
     });
   }
 
   if (action === "get_series_categories") {
-    let cats = await getVodCategories(env, ctx, portal, portalKey, session.token, proxyOpts, "series", false, logger).catch(() => []);
-    if (cats.length === 0) {
-      const vodCats = await getVodCategories(env, ctx, portal, portalKey, session.token, proxyOpts, "vod", false, logger).catch(() => []);
-      cats = vodCats.filter((c) => /series|show|serial/i.test(String(c.title || "")));
-    }
+    const { result: cats } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, async (s) => {
+      let sc = await getVodCategories(env, ctx, portal, portalKey, s.token, proxyOpts, "series", false, logger).catch(() => []);
+      if (sc.length === 0) {
+        const vodCats = await getVodCategories(env, ctx, portal, portalKey, s.token, proxyOpts, "vod", false, logger).catch(() => []);
+        sc = vodCats.filter((c) => /series|show|serial/i.test(String(c.title || "")));
+      }
+      return sc;
+    });
     return xtreamJson(
       cats
         .filter((c) => String(c.id) !== "*")
@@ -315,20 +473,32 @@ export async function handleXtreamPlayerApi(
   }
 
   if (action === "get_series") {
-    const seriesRes = await getVodList(
-      env,
-      ctx,
-      portal,
-      portalKey,
-      session.token,
-      proxyOpts,
-      { type: "series", category: categoryId || "*", page: 1, pages: 3 },
-      logger
+    const targetCat = categoryId && categoryId !== "0" ? categoryId : "*";
+    const { result: seriesRes } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, (s) =>
+      getVodList(
+        env,
+        ctx,
+        portal,
+        portalKey,
+        s.token,
+        proxyOpts,
+        { type: "series", category: targetCat, page: 1, pages: 6 },
+        logger
+      )
     );
     const seriesMap: Record<string, string> = {};
+    const usedIds = new Set<number>();
     const list = seriesRes.items.map((item, idx) => {
-      const sid = toNumericId(item.id, idx + 1);
-      seriesMap[String(sid)] = JSON.stringify({ id: item.id, name: item.name, cmd: item.cmd || "" });
+      const sid = allocateNumericId(item.id, usedIds, `series:${item.id}:${idx}`);
+      seriesMap[String(sid)] = JSON.stringify({
+        id: item.id,
+        name: item.name,
+        cmd: item.cmd || "",
+        logo: item.logo || "",
+        description: item.description || "",
+        year: item.year || "",
+        genres: item.genres || item.groupTitle || "",
+      });
       return {
         num: idx + 1,
         name: item.name,
@@ -341,7 +511,7 @@ export async function handleXtreamPlayerApi(
         releaseDate: item.year || "",
         last_modified: "0",
         rating: item.rating || "",
-        rating_5based: item.rating ? Math.min(5, Math.round((Number(item.rating) / 2) * 10) / 10) : 0,
+        rating_5based: safeRating5(item.rating),
         category_id: item.categoryId || "0",
       };
     });
@@ -351,10 +521,10 @@ export async function handleXtreamPlayerApi(
 
   if (action === "get_series_info") {
     const rawMeta = await lookupXtreamCmd(env, portalKey, "series", seriesId);
-    let parsedMeta: { id?: string; name?: string; cmd?: string } = {};
+    let parsedMeta: { id?: string; name?: string; cmd?: string; logo?: string; description?: string; year?: string; genres?: string } = {};
     if (rawMeta) {
       try {
-        parsedMeta = JSON.parse(rawMeta) as { id?: string; name?: string; cmd?: string };
+        parsedMeta = JSON.parse(rawMeta) as typeof parsedMeta;
       } catch {
         parsedMeta = {};
       }
@@ -364,19 +534,24 @@ export async function handleXtreamPlayerApi(
       name: parsedMeta.name || `Series ${seriesId}`,
       cmd: parsedMeta.cmd || "",
       categoryId: "",
-      groupTitle: "Series",
-      logo: "",
+      groupTitle: parsedMeta.genres || "Series",
+      logo: parsedMeta.logo || "",
+      description: parsedMeta.description || "",
+      year: parsedMeta.year || "",
       isSeries: true,
     };
-    const episodes = await getSeriesEpisodes(env, ctx, portal, session.token, proxyOpts, dummySeries, logger);
+    const { result: episodes } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, (s) =>
+      getSeriesEpisodes(env, ctx, portal, s.token, proxyOpts, dummySeries, logger)
+    );
     const epMap: Record<string, string> = {};
+    const usedEpIds = new Set<number>();
     const grouped: Record<string, Array<Record<string, unknown>>> = {};
     const seasonSet = new Set<number>();
 
     episodes.forEach((ep, idx) => {
       const sKey = String(ep.seasonNumber || 1);
       seasonSet.add(ep.seasonNumber || 1);
-      const eid = String(toNumericId(`${seriesId}${String(ep.seasonNumber).padStart(2, "0")}${String(ep.seriesNumber).padStart(3, "0")}`, idx + 1));
+      const eid = String(allocateNumericId("", usedEpIds, `ep:${seriesId}:${sKey}:${ep.seriesNumber}:${ep.id}:${idx}`));
       epMap[eid] = JSON.stringify({ cmd: ep.cmd, episode: ep.seriesNumber });
       if (!grouped[sKey]) grouped[sKey] = [];
       grouped[sKey].push({
@@ -384,7 +559,7 @@ export async function handleXtreamPlayerApi(
         episode_num: ep.seriesNumber,
         title: ep.name,
         container_extension: "mp4",
-        info: { movie_image: ep.logo || "" },
+        info: { movie_image: ep.logo || dummySeries.logo || "" },
         season: ep.seasonNumber || 1,
       });
     });
@@ -402,17 +577,22 @@ export async function handleXtreamPlayerApi(
       seasons,
       info: {
         name: dummySeries.name,
-        cover: "",
-        plot: "",
+        cover: dummySeries.logo || "",
+        plot: dummySeries.description || "",
+        genre: dummySeries.groupTitle || "",
+        releaseDate: dummySeries.year || "",
       },
       episodes: grouped,
     });
   }
 
   if (action === "get_short_epg" || action === "get_simple_data_table") {
-    const chId = (await lookupXtreamCmd(env, portalKey, "live", streamId)) || streamId;
-    const epgSize = action === "get_simple_data_table" ? Math.max(limit, 40) : limit;
-    const programs = await getShortEpg(env, ctx, portal, session.token, proxyOpts, chId, epgSize, logger, portalKey);
+    const liveMeta = await lookupXtreamLiveMeta(env, portalKey, streamId);
+    const chId = liveMeta?.id || streamId;
+    const epgSize = action === "get_simple_data_table" ? Math.max(limit, 40) : Math.max(limit, 20);
+    const { result: programs } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, (s) =>
+      getShortEpg(env, ctx, portal, s.token, proxyOpts, chId, epgSize, logger, portalKey)
+    );
     const nowSec = Math.floor(Date.now() / 1000);
     return xtreamJson({
       epg_listings: programs.map((p, idx) => {
@@ -424,11 +604,11 @@ export async function handleXtreamPlayerApi(
         return {
           id: p.id || String(idx + 1),
           epg_id: chId,
-          title: btoa(unescape(encodeURIComponent(p.name || "Program"))),
+          title: utf8ToBase64(p.name || "Program"),
           lang: "en",
           start: p.time || "",
           end: p.time_to || "",
-          description: btoa(unescape(encodeURIComponent(p.descr || ""))),
+          description: utf8ToBase64(p.descr || ""),
           channel_id: chId,
           start_timestamp: String(startTs),
           stop_timestamp: String(stopTs),
@@ -463,22 +643,28 @@ export async function handleXtreamGetM3u(
   const portal = auth.portal;
   const portalKey = await portalKeyFor(portal);
   const proxyOpts = resolveProxyOptions(env, url, portal);
-  const session = await getSession(env, ctx, portal, portalKey, proxyOpts, false, logger);
-  const bundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger);
-  const vodRes = await getVodList(
-    env,
-    ctx,
-    portal,
-    portalKey,
-    session.token,
-    proxyOpts,
-    { type: "vod", category: "*", page: 1, pages: 3 },
-    logger
-  ).catch(() => ({ items: [] as VodItem[], cached: false }));
+
+  const { session, result } = await runXtreamWithSession(env, ctx, portal, portalKey, proxyOpts, logger, async (s) => {
+    const bundle = await getChannels(env, ctx, portal, portalKey, s.token, proxyOpts, false, logger);
+    const vodRes = await getVodList(
+      env,
+      ctx,
+      portal,
+      portalKey,
+      s.token,
+      proxyOpts,
+      { type: "vod", category: "*", page: 1, pages: 4 },
+      logger
+    ).catch(() => ({ items: [] as VodItem[], cached: false }));
+    return { bundle, vodRes };
+  });
 
   const streamMode = (url.searchParams.get("stream_mode") || url.searchParams.get("mode") || env.DEFAULT_STREAM_MODE || "redirect") === "proxy"
     ? "proxy"
     : "redirect";
+
+  const qProxy = url.searchParams.get("proxy");
+  const useProxy = qProxy !== null ? qProxy !== "0" && qProxy !== "false" : undefined;
 
   const m3u = generateM3U({
     origin: url.origin,
@@ -487,12 +673,14 @@ export async function handleXtreamGetM3u(
     accountInfo: session.accountInfo,
     clientIp: request.headers.get("CF-Connecting-IP") || "Unknown",
     usedProxy: session.usedProxy,
-    cached: bundle.cached,
-    channels: bundle.channels,
-    vodItems: vodRes.items,
+    cached: result.bundle.cached,
+    channels: result.bundle.channels,
+    vodItems: result.vodRes.items,
     options: {
       type: "all",
       streamMode,
+      useProxy,
+      userAgent: url.searchParams.get("ua") || undefined,
       portalId: portal.id,
       apiKey: env.API_KEY?.trim() ? password : undefined,
       includeInfo: false,

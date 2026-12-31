@@ -233,13 +233,16 @@ export function generateM3U(input: GenerateM3UInput): string {
   const suffix = buildQuerySuffix(effectiveOpts, portal.id, strictExtra);
   const catchupJoin = suffix ? "&" : "?";
   for (const ch of channels) {
-    const catchupUrl = `${origin}/catchup/${encodeURIComponent(ch.streamId)}.m3u8${suffix}${catchupJoin}utc={utc}&lutc={lutc}&duration={duration}`;
+    const rawDays = ch.archiveDuration && ch.archiveDuration > 0 ? ch.archiveDuration : 7;
+    const catchupDays = rawDays >= 24 ? Math.max(1, Math.min(30, Math.round(rawDays / 24))) : Math.min(30, rawDays);
+    const chIdPart = ch.id ? `&ch_id=${encodeURIComponent(ch.id)}` : "";
+    const catchupUrl = `${origin}/catchup/${encodeURIComponent(ch.streamId)}.m3u8${suffix}${catchupJoin}utc={utc}&lutc={lutc}&duration={duration}${chIdPart}`;
     const attrs = [
       `tvg-id="${escapeAttr(ch.tvgId)}"`,
       `tvg-name="${escapeAttr(ch.name)}"`,
       ch.logo ? `tvg-logo="${escapeAttr(ch.logo)}"` : "",
       ch.number ? `tvg-chno="${escapeAttr(ch.number)}"` : "",
-      ch.archive ? `catchup="default" catchup-days="${ch.archiveDuration || 7}" catchup-source="${escapeAttr(catchupUrl)}"` : "",
+      ch.archive ? `catchup="default" catchup-days="${catchupDays}" catchup-source="${escapeAttr(catchupUrl)}"` : "",
       `group-title="${escapeAttr(ch.groupTitle)}"`,
     ]
       .filter(Boolean)

@@ -487,15 +487,25 @@ function createContentLengthStream(limit: number): TransformStream<Uint8Array, U
   });
 }
 
+function serializeRequestBody(body: BodyInit | null | undefined): string | undefined {
+  if (typeof body === "string") return body;
+  if (body instanceof URLSearchParams) return body.toString();
+  return undefined;
+}
+
 function buildRawHttpRequest(
   requestTarget: string,
   method: string,
   hostHeader: string,
   headers: Headers,
-  proxyAuthHeader?: string
+  proxyAuthHeader?: string,
+  bodyText?: string
 ): string {
   const lines: string[] = [`${method} ${requestTarget} HTTP/1.1`, `Host: ${hostHeader}`];
   const skip = new Set(["host", "connection", "proxy-connection", "proxy-authorization", "accept-encoding", "transfer-encoding"]);
+  if (bodyText !== undefined) {
+    skip.add("content-length");
+  }
   headers.forEach((value, key) => {
     if (!skip.has(key.toLowerCase())) {
       lines.push(`${key}: ${value}`);
@@ -504,10 +514,14 @@ function buildRawHttpRequest(
   if (proxyAuthHeader) {
     lines.push(`Proxy-Authorization: ${proxyAuthHeader}`);
   }
+  if (bodyText !== undefined) {
+    const byteLen = new TextEncoder().encode(bodyText).byteLength;
+    lines.push(`Content-Length: ${byteLen}`);
+  }
   // Request uncompressed identity bytes for reliable streaming across proxy tunnels.
   lines.push("Accept-Encoding: identity");
   lines.push("Connection: close");
-  lines.push("", "");
+  lines.push("", bodyText ?? "");
   return lines.join("\r\n");
 }
 
@@ -598,7 +612,8 @@ async function performSocks5Handshake(
 async function socketToHttpResponse(
   socket: Socket,
   requestText: string,
-  timeoutMs: number
+  timeoutMs: number,
+  method = "GET"
 ): Promise<Response> {
   const writer = socket.writable.getWriter();
   await withTimeout(writer.write(new TextEncoder().encode(requestText)), timeoutMs, "Proxy write");
@@ -608,7 +623,7 @@ async function socketToHttpResponse(
   const { headText, remainder } = await withTimeout(readUntilHeaders(reader), timeoutMs, "Proxy read headers");
   const { status, statusText, headers } = parseHttpResponseHead(headText);
 
-  const nullBody = status === 204 || status === 304 || (status >= 100 && status < 200);
+  const nullBody = method.toUpperCase() === "HEAD" || status === 204 || status === 304 || (status >= 100 && status < 200);
   if (nullBody) {
     reader.releaseLock();
     void socket.close().catch(() => {});
@@ -708,6 +723,7 @@ async function fetchThroughProxyOnce(
   const url = new URL(targetUrl);
   const method = (init.method || "GET").toUpperCase();
   const headers = new Headers(init.headers);
+  const bodyText = serializeRequestBody(init.body);
   const isHttps = url.protocol === "https:";
   const targetPort = url.port ? Number.parseInt(url.port, 10) : isHttps ? 443 : 80;
   const hostHeader = url.port ? `${url.hostname}:${url.port}` : url.hostname;
@@ -716,7 +732,15 @@ async function fetchThroughProxyOnce(
 
   const rawSocket = connect(
     { hostname: proxy.ip, port: proxy.port },
-    { secureTransport: isHttps && proxy.protocol !== "http" && proxy.protocol !== "socks5" && proxy.protocol !== "socks4" ? "on" : "starttls", allowHalfOpen: true }
+    {
+      secureTransport:
+        proxy.protocol === "https"
+          ? "on"
+          : isHttps && proxy.protocol !== "http" && proxy.protocol !== "socks5" && proxy.protocol !== "socks4"
+            ? "on"
+            : "starttls",
+      allowHalfOpen: true,
+    }
   );
 
   try {
@@ -725,15 +749,15 @@ async function fetchThroughProxyOnce(
     if (proxy.protocol === "socks5") {
       await performSocks5Handshake(rawSocket, url.hostname, targetPort, timeoutMs, proxy.username, proxy.password);
       const activeSocket = isHttps ? rawSocket.startTls({ expectedServerHostname: url.hostname }) : rawSocket;
-      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers);
-      return await socketToHttpResponse(activeSocket, reqText, timeoutMs);
+      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers, undefined, bodyText);
+      return await socketToHttpResponse(activeSocket, reqText, timeoutMs, method);
     }
 
     if (proxy.protocol === "socks4") {
       await performSocks4aHandshake(rawSocket, url.hostname, targetPort, timeoutMs);
       const activeSocket = isHttps ? rawSocket.startTls({ expectedServerHostname: url.hostname }) : rawSocket;
-      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers);
-      return await socketToHttpResponse(activeSocket, reqText, timeoutMs);
+      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers, undefined, bodyText);
+      return await socketToHttpResponse(activeSocket, reqText, timeoutMs, method);
     }
 
     // HTTP forward proxy
@@ -754,13 +778,13 @@ async function fetchThroughProxyOnce(
       }
 
       const tlsSocket = rawSocket.startTls({ expectedServerHostname: url.hostname });
-      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers);
-      return await socketToHttpResponse(tlsSocket, reqText, timeoutMs);
+      const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers, undefined, bodyText);
+      return await socketToHttpResponse(tlsSocket, reqText, timeoutMs, method);
     }
 
     // Plain HTTP absolute-URI proxy request
-    const reqText = buildRawHttpRequest(targetUrl, method, hostHeader, headers, proxyAuthHeader);
-    return await socketToHttpResponse(rawSocket, reqText, timeoutMs);
+    const reqText = buildRawHttpRequest(targetUrl, method, hostHeader, headers, proxyAuthHeader, bodyText);
+    return await socketToHttpResponse(rawSocket, reqText, timeoutMs, method);
   } catch (err) {
     // Fire-and-forget close so dead half-open sockets do not stall timeout handling
     void rawSocket.close().catch(() => {});
@@ -785,7 +809,13 @@ async function fetchThroughProxyWithUrl(
       return { response: resp, finalUrl: currentUrl };
     }
     try {
-      currentUrl = new URL(location, currentUrl).toString();
+      const nextUrl = new URL(location, currentUrl).toString();
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // Ignore cancel errors on redirect bodies
+      }
+      currentUrl = nextUrl;
       if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && (currentInit.method || "GET").toUpperCase() === "POST")) {
         currentInit = { ...currentInit, method: "GET", body: undefined };
       }
@@ -808,7 +838,130 @@ export async function fetchThroughProxy(
 }
 
 function shouldFallbackFromDirect(status: number): boolean {
-  return status === 403 || status === 502 || status === 503 || status === 520 || status === 521 || status === 522 || status === 524;
+  return (
+    status === 403 ||
+    status === 502 ||
+    status === 503 ||
+    status === 520 ||
+    status === 521 ||
+    status === 522 ||
+    status === 524 ||
+    status === 530
+  );
+}
+
+function isPublicDirectTcpHost(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return false;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 10 || a === 127 || a === 0) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+  }
+  return true;
+}
+
+async function fetchDirectTcpOnce(
+  targetUrl: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const url = new URL(targetUrl);
+  const method = (init.method || "GET").toUpperCase();
+  const headers = new Headers(init.headers);
+  const bodyText = serializeRequestBody(init.body);
+  const isHttps = url.protocol === "https:";
+  const targetPort = url.port ? Number.parseInt(url.port, 10) : isHttps ? 443 : 80;
+  const hostHeader = url.port ? `${url.hostname}:${url.port}` : url.hostname;
+  const pathAndQuery = `${url.pathname}${url.search}`;
+
+  const socket = connect(
+    { hostname: url.hostname, port: targetPort },
+    { secureTransport: isHttps ? "on" : "off", allowHalfOpen: true }
+  );
+  try {
+    await withTimeout(socket.opened, timeoutMs, `Direct TCP ${url.hostname}:${targetPort}`);
+    const reqText = buildRawHttpRequest(pathAndQuery, method, hostHeader, headers, undefined, bodyText);
+    return await socketToHttpResponse(socket, reqText, timeoutMs, method);
+  } catch (err) {
+    void socket.close().catch(() => {});
+    throw err;
+  }
+}
+
+async function fetchDirectTcpWithUrl(
+  targetUrl: string,
+  init: RequestInit,
+  timeoutMs: number,
+  maxRedirects = 3
+): Promise<{ response: Response; finalUrl: string }> {
+  let currentUrl = targetUrl;
+  let currentInit = init;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!isPublicDirectTcpHost(currentUrl)) {
+      throw new Error(`Direct TCP blocked disallowed redirect host: ${currentUrl.slice(0, 80)}`);
+    }
+    const resp = await fetchDirectTcpOnce(currentUrl, currentInit, timeoutMs);
+    const isRedirect = resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308;
+    const location = resp.headers.get("location");
+    if (!isRedirect || !location || currentInit.redirect === "manual" || hop === maxRedirects) {
+      return { response: resp, finalUrl: currentUrl };
+    }
+    try {
+      const nextUrl = new URL(location, currentUrl).toString();
+      if (!isPublicDirectTcpHost(nextUrl)) {
+        try { await resp.body?.cancel(); } catch {}
+        throw new Error(`Direct TCP refused redirect to non-public host`);
+      }
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+      currentUrl = nextUrl;
+      if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && (currentInit.method || "GET").toUpperCase() === "POST")) {
+        currentInit = { ...currentInit, method: "GET", body: undefined };
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("non-public host")) throw err;
+      return { response: resp, finalUrl: currentUrl };
+    }
+  }
+  throw new Error("Exceeded maximum direct TCP redirects");
+}
+
+async function looksLikeCloudflareFetchBlock(status: number, response: Response): Promise<boolean> {
+  if (status !== 403 && status !== 530) return false;
+  const ct = (response.headers.get("content-type") || "").toLowerCase();
+  if (!ct.includes("text/plain")) return false;
+  const len = Number.parseInt(response.headers.get("content-length") || "", 10);
+  if (Number.isFinite(len) && (len < 14 || len > 64)) return false;
+  try {
+    const snippet = (await response.clone().text()).trim();
+    return /^error code:\s*(1003|1016)\b/i.test(snippet);
+  } catch {
+    return Number.isFinite(len) && (len === 16 || len === 17);
+  }
 }
 
 /**
@@ -836,8 +989,36 @@ export async function proxyFetch(
     return response;
   };
 
+  const tryDirectTcpBypass = async (prevResponse: Response): Promise<ProxyFetchResult | null> => {
+    if (!isPublicDirectTcpHost(targetUrl)) return null;
+    const start = Date.now();
+    try {
+      const tcpRes = await fetchDirectTcpWithUrl(targetUrl, init, Math.min(options.timeoutMs, 8000));
+      attempts.push({ target: "direct-tcp", ok: tcpRes.response.ok, status: tcpRes.response.status, durationMs: Date.now() - start });
+      logger?.info("direct_tcp_bypass_succeeded", {
+        targetUrl: targetUrl.slice(0, 120),
+        status: tcpRes.response.status,
+      });
+      try {
+        await prevResponse.body?.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+      return { response: tcpRes.response, usedProxy: "DIRECT-TCP", finalUrl: tcpRes.finalUrl, attempts };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      attempts.push({ target: "direct-tcp", ok: false, error: msg, durationMs: Date.now() - start });
+      logger?.warn("direct_tcp_bypass_failed", { targetUrl: targetUrl.slice(0, 120), error: msg });
+      return null;
+    }
+  };
+
   if (effectiveMode === "direct_only") {
     const response = await doDirect("direct");
+    if (await looksLikeCloudflareFetchBlock(response.status, response)) {
+      const tcpBypass = await tryDirectTcpBypass(response);
+      if (tcpBypass) return tcpBypass;
+    }
     return { response, usedProxy: null, finalUrl: response.url || targetUrl, attempts };
   }
 
@@ -845,11 +1026,23 @@ export async function proxyFetch(
   if (effectiveMode === "direct_first") {
     try {
       const response = await doDirect("direct");
-      if (!shouldFallbackFromDirect(response.status)) {
+      if (await looksLikeCloudflareFetchBlock(response.status, response)) {
+        const tcpBypass = await tryDirectTcpBypass(response);
+        if (tcpBypass && !shouldFallbackFromDirect(tcpBypass.response.status)) {
+          return tcpBypass;
+        }
+        if (tcpBypass) {
+          directFallbackResponse = tcpBypass.response;
+        } else {
+          directFallbackResponse = response;
+        }
+        logger?.warn("direct_fetch_blocked_trying_proxy", { targetUrl, status: response.status });
+      } else if (!shouldFallbackFromDirect(response.status)) {
         return { response, usedProxy: null, finalUrl: response.url || targetUrl, attempts };
+      } else {
+        directFallbackResponse = response;
+        logger?.warn("direct_fetch_blocked_trying_proxy", { targetUrl, status: response.status });
       }
-      directFallbackResponse = response;
-      logger?.warn("direct_fetch_blocked_trying_proxy", { targetUrl, status: response.status });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       attempts.push({ target: "direct", ok: false, error: message, durationMs: 0 });
@@ -918,6 +1111,10 @@ export async function proxyFetch(
   // NEVER fall back to direct in proxy_only mode
   if (effectiveMode === "proxy_first" && options.fallbackDirect) {
     const response = await doDirect("direct-fallback");
+    if (await looksLikeCloudflareFetchBlock(response.status, response)) {
+      const tcpBypass = await tryDirectTcpBypass(response);
+      if (tcpBypass) return tcpBypass;
+    }
     return { response, usedProxy: null, finalUrl: response.url || targetUrl, attempts };
   }
 

@@ -160,6 +160,7 @@ export interface EpgProgram {
   stop_timestamp?: number;
   duration?: number;
   mark_archive?: number | string;
+  real_id?: string | number;
 }
 
 export type ProxyProtocol = "http" | "https" | "socks5" | "socks4";

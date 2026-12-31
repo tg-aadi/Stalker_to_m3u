@@ -1,4 +1,4 @@
-import { cacheDelete, cacheGetJson, cachePutJson, portalCachePrefix, withJsonCache } from "./cache";
+import { cacheDeletePrefix, cacheGetJson, cachePutJson, portalCachePrefix, withJsonCache } from "./cache";
 import { parseIntEnv } from "./config";
 import { computeStalkerDeviceInfo, generateHardwareVersions } from "./crypto";
 import type { RequestLogger } from "./logger";
@@ -555,10 +555,7 @@ export async function getSession(
 }
 
 export async function invalidateSession(env: AppEnv, portalKey: string): Promise<void> {
-  await cacheDelete(env, `${portalCachePrefix(portalKey)}session`);
-  await cacheDelete(env, `${portalCachePrefix(portalKey)}session:direct`);
-  await cacheDelete(env, `${portalCachePrefix(portalKey)}session:auto`);
-  await cacheDelete(env, `${portalCachePrefix(portalKey)}session:proxy_only:in`);
+  await cacheDeletePrefix(env, `${portalCachePrefix(portalKey)}session`);
 }
 
 export async function getGenres(
@@ -647,7 +644,7 @@ export async function getChannels(
   logger?: RequestLogger
 ): Promise<{ channels: Channel[]; genres: Genre[]; cached: boolean }> {
   const ttl = parseIntEnv(env.PLAYLIST_CACHE_TTL, 900, 60);
-  const cacheKey = `${portalCachePrefix(portalKey)}channels`;
+  const cacheKey = `${portalCachePrefix(portalKey)}channels:v2`;
 
   const res = await withJsonCache<{ channels: Channel[]; genres: Genre[] }>(
     env,
@@ -708,6 +705,13 @@ export async function getChannels(
         const name = String(item.name || "Unknown");
         const cmd = String(item.cmd || "");
         const genreId = String(item.tv_genre_id || "");
+        const rawDur = Number(item.tv_archive_duration || 0);
+        const archiveDuration =
+          Number.isFinite(rawDur) && rawDur > 0
+            ? rawDur >= 24
+              ? Math.max(1, Math.min(30, Math.round(rawDur / 24)))
+              : Math.min(30, rawDur)
+            : undefined;
         return {
           id,
           name,
@@ -719,7 +723,8 @@ export async function getChannels(
           logo: normalizeLogoUrl(portal, item.logo ? String(item.logo) : "", "live"),
           number: item.number ? String(item.number) : undefined,
           hd: item.hd === 1 || item.hd === "1" || /\b(HD|FHD|4K|UHD)\b/i.test(name),
-          archive: item.enable_tv_archive === 1 || item.enable_tv_archive === "1",
+          archive: item.enable_tv_archive === 1 || item.enable_tv_archive === "1" || Boolean(archiveDuration),
+          archiveDuration,
         };
       });
 
@@ -1073,11 +1078,16 @@ export async function getVodList(
       return { raw, total };
     }
     const extraPageNums = Array.from({ length: maxExtra }, (_, i) => startPage + i + 1);
-    const extraResults = await Promise.all(
-      extraPageNums.map((p) =>
-        fetchOrderedPage(reqType, reqCat, p, reqSearch).catch(() => ({ raw: [] as Array<Record<string, unknown>>, total: 0 }))
-      )
-    );
+    const extraResults: Array<{ raw: Array<Record<string, unknown>>; total: number }> = [];
+    for (let i = 0; i < extraPageNums.length; i += 3) {
+      const chunk = extraPageNums.slice(i, i + 3);
+      const chunkRes = await Promise.all(
+        chunk.map((p) =>
+          fetchOrderedPage(reqType, reqCat, p, reqSearch).catch(() => ({ raw: [] as Array<Record<string, unknown>>, total: 0 }))
+        )
+      );
+      extraResults.push(...chunkRes);
+    }
     const seenIds = new Set(raw.map((it, idx) => String(it.id ?? idx)));
     for (const er of extraResults) {
       for (const it of er.raw) {
@@ -1135,13 +1145,18 @@ export async function getVodList(
           items = movieOnly;
         } else if (fallbackCats.length > 0) {
           try {
-            const catsToFetch = fallbackCats.slice(0, pages > 1 ? 3 : 1);
+            const catsToFetch = fallbackCats.slice(0, pages > 1 ? 4 : 1);
             const perCatPages = pages > 1 ? 2 : 1;
-            const catBundles = await Promise.all(
-              catsToFetch.map((mc) =>
-                fetchOrderedPages("vod", String(mc.id), page, perCatPages, "").catch(() => ({ raw: [] as Array<Record<string, unknown>>, total: 0 }))
-              )
-            );
+            const catBundles: Array<{ raw: Array<Record<string, unknown>>; total: number }> = [];
+            for (let i = 0; i < catsToFetch.length; i += 2) {
+              const chunk = catsToFetch.slice(i, i + 2);
+              const chunkRes = await Promise.all(
+                chunk.map((mc) =>
+                  fetchOrderedPages("vod", String(mc.id), page, perCatPages, "").catch(() => ({ raw: [] as Array<Record<string, unknown>>, total: 0 }))
+                )
+              );
+              catBundles.push(...chunkRes);
+            }
             const combined: VodItem[] = [...movieOnly];
             const seenVod = new Set(combined.map((it) => it.id));
             let catTotalSum = 0;
@@ -1392,7 +1407,9 @@ export async function createStreamLink(
   }
 
   let lastErr: unknown = null;
+  const authFailedCmds = new Set<string>();
   for (const attempt of attempts) {
+    if (authFailedCmds.has(`${attempt.type}|${attempt.cmd}`)) continue;
     const epParam = attempt.episode ? `&series=${attempt.episode}` : "";
     const extra = attempt.type === "itv" || attempt.minimal ? "" : "&forced_storage=0&disable_ad=0&download=0";
     const query = `type=${attempt.type}&action=create_link&cmd=${encodeURIComponent(attempt.cmd)}${epParam}${extra}&JsHttpRequest=1-xml`;
@@ -1430,11 +1447,15 @@ export async function createStreamLink(
       }
     } catch (err) {
       lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (/authorization failed/i.test(errMsg)) {
+        authFailedCmds.add(`${attempt.type}|${attempt.cmd}`);
+      }
       logger?.warn("create_link_attempt_failed", {
         type: attempt.type,
         cmd: attempt.cmd,
         episode: attempt.episode,
-        error: err instanceof Error ? err.message : String(err),
+        error: errMsg,
       });
     }
   }
@@ -1483,14 +1504,23 @@ export function buildCatchupUrlCandidates(
     }
   }
 
-  // 2. Flussonic archive URLs: .../index.m3u8 -> .../timeshift_abs-<utc>.m3u8 & .../index-<utc>-<dur>.m3u8
+  // 2. Flussonic archive URLs: .../index.m3u8 -> timeshift_abs-<utc>, archive-<utc>-<dur>, mono-<utc>-<dur>, index-<utc>-<dur>
   if (/\/(index|mono|video)\.m3u8$/i.test(parsed.pathname)) {
+    const safeDur = Math.max(60, Math.floor(durationSec));
     const absUrl = new URL(parsed.toString());
     absUrl.pathname = absUrl.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/timeshift_abs-${utc}.m3u8`);
     pushUnique(absUrl.toString());
 
+    const archiveUrl = new URL(parsed.toString());
+    archiveUrl.pathname = archiveUrl.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/archive-${utc}-${safeDur}.m3u8`);
+    pushUnique(archiveUrl.toString());
+
+    const monoUrl = new URL(parsed.toString());
+    monoUrl.pathname = monoUrl.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/mono-${utc}-${safeDur}.m3u8`);
+    pushUnique(monoUrl.toString());
+
     const segUrl = new URL(parsed.toString());
-    segUrl.pathname = segUrl.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/index-${utc}-${Math.max(60, durationSec)}.m3u8`);
+    segUrl.pathname = segUrl.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/index-${utc}-${safeDur}.m3u8`);
     pushUnique(segUrl.toString());
   }
 
@@ -1519,13 +1549,33 @@ export function buildCatchupUrlFromLive(
   return buildCatchupUrlCandidates(liveUrl, utc, lutc, durationSec)[0] || liveUrl;
 }
 
+function parseProgramTimestamp(rawTs: unknown, rawTimeStr: unknown): number {
+  const n = Number(rawTs || 0);
+  if (Number.isFinite(n) && n > 0) return n > 1e11 ? Math.floor(n / 1000) : Math.floor(n);
+  if (typeof rawTimeStr === "string" && rawTimeStr.trim()) {
+    const normalized = rawTimeStr.trim().replace(" ", "T");
+    const parsed = Date.parse(normalized.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : `${normalized}Z`);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed / 1000);
+  }
+  return 0;
+}
+
 export async function createCatchupStreamCandidates(
   env: AppEnv,
   ctx: ExecutionContext | null,
   portal: PortalConfig,
   token: string,
   proxyOpts: ProxyFetchOptions,
-  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string; portalKey?: string; channelId?: string },
+  opts: {
+    idOrCmd: string;
+    utc: number;
+    lutc?: number;
+    duration?: number;
+    epgId?: string;
+    portalKey?: string;
+    channelId?: string;
+    skipLiveFallback?: boolean;
+  },
   logger?: RequestLogger
 ): Promise<string[]> {
   const utc = Math.floor(opts.utc);
@@ -1540,19 +1590,23 @@ export async function createCatchupStreamCandidates(
   if (!resolvedEpgId && utc > 0) {
     try {
       const chLookup = opts.channelId || opts.idOrCmd;
-      const epgList = await getShortEpg(env, ctx, portal, token, proxyOpts, chLookup, 40, logger, opts.portalKey);
+      const targetDate = new Date(utc * 1000).toISOString().slice(0, 10);
+      const epgList = await getShortEpg(env, ctx, portal, token, proxyOpts, chLookup, 40, logger, opts.portalKey, targetDate);
       const match = epgList.find((p) => {
-        const st = Number(p.start_timestamp || 0);
-        const en = Number(p.stop_timestamp || 0);
-        return p.id && st > 0 && en > 0 && utc >= st - 300 && utc <= en + 60;
+        const st = parseProgramTimestamp(p.start_timestamp, p.time);
+        const en = parseProgramTimestamp(p.stop_timestamp, p.time_to) || (st > 0 && p.duration ? st + Number(p.duration) : 0);
+        const itemId = p.id || (p.real_id !== undefined ? String(p.real_id) : "");
+        return Boolean(itemId) && st > 0 && en > 0 && utc >= st - 300 && utc <= en + 60;
       });
       if (match?.id) resolvedEpgId = String(match.id);
+      else if (match?.real_id !== undefined) resolvedEpgId = String(match.real_id);
     } catch {
       // Non-fatal: continue to live-URL timeshift fallback
     }
   }
 
   // 1. Try Stalker tv_archive create_link if epgId is available
+  let hasAuthoritativeArchive = false;
   if (resolvedEpgId) {
     const archiveCmds = [`auto /media/${resolvedEpgId}.mpg`, `/media/${resolvedEpgId}.mpg`];
     for (const cmd of archiveCmds) {
@@ -1573,6 +1627,8 @@ export async function createCatchupStreamCandidates(
           const resolved = resolveReturnedStreamUrl(portal, raw);
           if (/^https?:\/\//i.test(resolved)) {
             pushUnique(resolved);
+            hasAuthoritativeArchive = true;
+            if (opts.skipLiveFallback) break;
           }
         }
       } catch (err) {
@@ -1582,6 +1638,11 @@ export async function createCatchupStreamCandidates(
         });
       }
     }
+  }
+
+  // Skip extra createStreamLink round-trip when caller only needs the authoritative tv_archive redirect URL
+  if (hasAuthoritativeArchive && opts.skipLiveFallback) {
+    return candidates;
   }
 
   // 2. Fallback: create live stream link and generate all Xtream / Flussonic / utc timeshift candidates
@@ -1616,7 +1677,16 @@ export async function createCatchupStreamLink(
   portal: PortalConfig,
   token: string,
   proxyOpts: ProxyFetchOptions,
-  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string; portalKey?: string; channelId?: string },
+  opts: {
+    idOrCmd: string;
+    utc: number;
+    lutc?: number;
+    duration?: number;
+    epgId?: string;
+    portalKey?: string;
+    channelId?: string;
+    skipLiveFallback?: boolean;
+  },
   logger?: RequestLogger
 ): Promise<string> {
   const candidates = await createCatchupStreamCandidates(env, ctx, portal, token, proxyOpts, opts, logger);
@@ -1632,8 +1702,10 @@ export async function getShortEpg(
   channelId: string,
   size = 10,
   logger?: RequestLogger,
-  portalKey?: string
+  portalKey?: string,
+  targetDate?: string
 ): Promise<EpgProgram[]> {
+  const dateParam = targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate) ? targetDate : new Date().toISOString().slice(0, 10);
   const fetchEpg = async (): Promise<EpgProgram[]> => {
     const shortList = await stalkerGetJson<EpgProgram[]>(
       env,
@@ -1648,19 +1720,19 @@ export async function getShortEpg(
       .catch(() => [] as EpgProgram[]);
 
     const nowSec = Math.floor(Date.now() / 1000);
+    const todayStr = new Date().toISOString().slice(0, 10);
     const hasPast = shortList.some((p) => Number(p.stop_timestamp || 0) > 0 && Number(p.stop_timestamp || 0) < nowSec);
-    if (shortList.length > 0 && hasPast) {
+    if (shortList.length > 0 && hasPast && dateParam === todayStr) {
       return shortList;
     }
 
-    // Fallback/enrichment: fetch today's EPG table (many portals only return past archived shows here)
+    // Fallback/enrichment: fetch target date's EPG table (many portals only return past archived shows here)
     try {
-      const today = new Date().toISOString().slice(0, 10);
       const tableApi = await stalkerGetJson<{ data?: EpgProgram[] } | EpgProgram[]>(
         env,
         ctx,
         portal,
-        `type=epg&action=get_simple_data_table&ch_id=${encodeURIComponent(channelId)}&date=${today}&p=1&JsHttpRequest=1-xml`,
+        `type=epg&action=get_simple_data_table&ch_id=${encodeURIComponent(channelId)}&date=${dateParam}&p=1&JsHttpRequest=1-xml`,
         token,
         proxyOpts,
         logger
@@ -1691,7 +1763,7 @@ export async function getShortEpg(
   };
 
   if (portalKey) {
-    const key = `${portalCachePrefix(portalKey)}epg:${channelId}:${size}`;
+    const key = `${portalCachePrefix(portalKey)}epg:${channelId}:${size}:${dateParam}`;
     const res = await withJsonCache<EpgProgram[]>(env, ctx, key, 120, false, fetchEpg, (arr) => arr.length > 0);
     return res.value;
   }
@@ -1704,6 +1776,11 @@ export interface PortalFeatureReport {
   host: string;
   ok: boolean;
   error?: string;
+  channelsError?: string;
+  vodError?: string;
+  seriesError?: string;
+  epgError?: string;
+  catchupError?: string;
   channels: { total: number; archiveEnabled: number };
   epg: { working: boolean; sampleCount: number; pastShowsCount: number };
   vod: { working: boolean; categories: number; totalItems: number; fetchedSample: number };
@@ -1733,27 +1810,44 @@ export async function analyzePortalFeatures(
 
   try {
     const session = await getSession(env, ctx, portal, portalKey, proxyOpts, false, logger);
-    const [chBundle, vodRes, seriesRes] = await Promise.all([
-      getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger).catch(() => ({
-        channels: [] as Channel[],
-        genres: [] as Genre[],
-        cached: false,
-      })),
-      getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "vod", category: "*", page: 1, pages: 1 }, logger).catch(() => ({
-        items: [] as VodItem[],
-        categories: [] as VodCategory[],
-        totalItems: 0,
-        page: 1,
-        cached: false,
-      })),
-      getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "series", category: "*", page: 1, pages: 1 }, logger).catch(() => ({
-        items: [] as VodItem[],
-        categories: [] as VodCategory[],
-        totalItems: 0,
-        page: 1,
-        cached: false,
-      })),
-    ]);
+
+    // Run sequentially to stay well under per-portal rate limits and Cloudflare subrequest budgets
+    let chBundle: { channels: Channel[]; genres: Genre[]; cached: boolean } = {
+      channels: [],
+      genres: [],
+      cached: false,
+    };
+    try {
+      chBundle = await getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger);
+    } catch (err) {
+      report.channelsError = err instanceof Error ? err.message : String(err);
+    }
+
+    let vodRes: { items: VodItem[]; categories: VodCategory[]; totalItems: number; page: number; cached: boolean } = {
+      items: [],
+      categories: [],
+      totalItems: 0,
+      page: 1,
+      cached: false,
+    };
+    try {
+      vodRes = await getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "vod", category: "*", page: 1, pages: 1 }, logger);
+    } catch (err) {
+      report.vodError = err instanceof Error ? err.message : String(err);
+    }
+
+    let seriesRes: { items: VodItem[]; categories: VodCategory[]; totalItems: number; page: number; cached: boolean } = {
+      items: [],
+      categories: [],
+      totalItems: 0,
+      page: 1,
+      cached: false,
+    };
+    try {
+      seriesRes = await getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "series", category: "*", page: 1, pages: 1 }, logger);
+    } catch (err) {
+      report.seriesError = err instanceof Error ? err.message : String(err);
+    }
 
     const archiveChs = chBundle.channels.filter((c) => c.archive);
     report.channels = { total: chBundle.channels.length, archiveEnabled: archiveChs.length };
@@ -1771,28 +1865,40 @@ export async function analyzePortalFeatures(
 
     const probeCh = archiveChs[0] || chBundle.channels[0];
     if (probeCh) {
-      const epg = await getShortEpg(env, ctx, portal, session.token, proxyOpts, probeCh.id, 30, logger, portalKey).catch(() => []);
+      let epg: EpgProgram[] = [];
+      try {
+        epg = await getShortEpg(env, ctx, portal, session.token, proxyOpts, probeCh.id, 30, logger, portalKey);
+      } catch (err) {
+        report.epgError = err instanceof Error ? err.message : String(err);
+      }
       const nowSec = Math.floor(Date.now() / 1000);
-      const past = epg.filter((p) => Number(p.stop_timestamp || 0) > 0 && Number(p.stop_timestamp || 0) < nowSec);
+      const past = epg.filter((p) => {
+        const stopTs = parseProgramTimestamp(p.stop_timestamp, p.time_to);
+        return stopTs > 0 && stopTs < nowSec;
+      });
       report.epg = { working: epg.length > 0, sampleCount: epg.length, pastShowsCount: past.length };
 
       if (archiveChs.length > 0 || past.length > 0) {
-        const testUtc = past[0]?.start_timestamp ? Number(past[0].start_timestamp) : nowSec - 3600;
-        const testEpgId = past[0]?.id ? String(past[0].id) : undefined;
-        const cuUrl = await createCatchupStreamLink(
-          env,
-          ctx,
-          portal,
-          session.token,
-          proxyOpts,
-          { idOrCmd: probeCh.streamId, utc: testUtc, duration: 1800, epgId: testEpgId, portalKey, channelId: probeCh.id },
-          logger
-        ).catch(() => "");
-        if (cuUrl) {
-          report.catchup = {
-            mode: testEpgId && !cuUrl.includes("utc=") ? "tv_archive" : "timeshift",
-            testedUrl: cuUrl.slice(0, 120),
-          };
+        const testUtc = past[0] ? parseProgramTimestamp(past[0].start_timestamp, past[0].time) || nowSec - 3600 : nowSec - 3600;
+        const testEpgId = past[0]?.id ? String(past[0].id) : past[0]?.real_id !== undefined ? String(past[0].real_id) : undefined;
+        try {
+          const cuUrl = await createCatchupStreamLink(
+            env,
+            ctx,
+            portal,
+            session.token,
+            proxyOpts,
+            { idOrCmd: probeCh.streamId, utc: testUtc, duration: 1800, epgId: testEpgId, portalKey, channelId: probeCh.id, skipLiveFallback: true },
+            logger
+          );
+          if (cuUrl) {
+            report.catchup = {
+              mode: testEpgId && !cuUrl.includes("utc=") ? "tv_archive" : "timeshift",
+              testedUrl: cuUrl.slice(0, 120),
+            };
+          }
+        } catch (err) {
+          report.catchupError = err instanceof Error ? err.message : String(err);
         }
       }
     }

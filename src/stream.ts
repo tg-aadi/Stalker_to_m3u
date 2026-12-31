@@ -124,23 +124,21 @@ export async function proxyMediaStream(
     });
   }
 
-  const upstreamHeaders = new Headers();
-  upstreamHeaders.set("User-Agent", options.userAgent);
-  if (options.referer) {
-    upstreamHeaders.set("Referer", options.referer);
-  }
-  const range = request.headers.get("Range");
-  if (range) {
-    upstreamHeaders.set("Range", range);
-  }
-  const accept = request.headers.get("Accept");
-  if (accept) {
-    upstreamHeaders.set("Accept", accept);
-  }
-
-  let fetchResult: Awaited<ReturnType<typeof proxyFetch>>;
-  try {
-    fetchResult = await proxyFetch(
+  const doProxyAttempt = async (includeReferer: boolean) => {
+    const upstreamHeaders = new Headers();
+    upstreamHeaders.set("User-Agent", options.userAgent);
+    if (includeReferer && options.referer) {
+      upstreamHeaders.set("Referer", options.referer);
+    }
+    const range = request.headers.get("Range");
+    if (range) {
+      upstreamHeaders.set("Range", range);
+    }
+    const accept = request.headers.get("Accept");
+    if (accept) {
+      upstreamHeaders.set("Accept", accept);
+    }
+    return proxyFetch(
       env,
       ctx,
       targetUrl,
@@ -152,6 +150,27 @@ export async function proxyMediaStream(
       options.proxyOpts,
       options.logger
     );
+  };
+
+  let fetchResult: Awaited<ReturnType<typeof proxyFetch>>;
+  try {
+    fetchResult = await doProxyAttempt(Boolean(options.referer));
+    // Many IPTV CDNs (e.g. livebox.pro) return HTTP 401/403 when a portal Referer header is sent.
+    if (
+      options.referer &&
+      (fetchResult.response.status === 401 || fetchResult.response.status === 403)
+    ) {
+      try {
+        await fetchResult.response.body?.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+      options.logger?.info("proxy_media_retrying_without_referer", {
+        prevStatus: fetchResult.response.status,
+        targetUrl: targetUrl.slice(0, 120),
+      });
+      fetchResult = await doProxyAttempt(false);
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     options.logger?.warn("proxy_media_fetch_failed", { targetUrl: targetUrl.slice(0, 120), error: msg });
@@ -165,6 +184,28 @@ export async function proxyMediaStream(
   const contentType = upstream.headers.get("Content-Type") || "application/octet-stream";
   const finalUrl = fetchResult.finalUrl || upstream.url || targetUrl;
 
+  if (upstream.status === 530) {
+    let detail = "";
+    try {
+      detail = (await upstream.text()).slice(0, 120).trim();
+    } catch {
+      detail = "";
+    }
+    return new Response(
+      JSON.stringify({
+        error: `Cloudflare origin DNS error (HTTP 530${detail ? `: ${detail}` : ""}) fetching stream host. Use redirect mode (default) or a working proxy.`,
+        upstreamUrl: finalUrl,
+      }),
+      {
+        status: 502,
+        headers: withCors({
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Used-Proxy": fetchResult.usedProxy || "DIRECT",
+        }),
+      }
+    );
+  }
+
   const responseHeaders = withCors();
   responseHeaders.set("Content-Type", contentType);
   responseHeaders.set("X-Used-Proxy", fetchResult.usedProxy || "DIRECT");
@@ -175,8 +216,11 @@ export async function proxyMediaStream(
     if (val) responseHeaders.set(name, val);
   }
 
+  const rawLen = Number.parseInt(upstream.headers.get("Content-Length") || "", 10);
+  const safeToBuffer = !Number.isFinite(rawLen) || rawLen < 2 * 1024 * 1024;
+
   // Only buffer bounded HLS text manifests for URI rewriting; stream video segments directly.
-  if (request.method !== "HEAD" && upstream.ok && isM3u8Content(finalUrl, contentType)) {
+  if (request.method !== "HEAD" && upstream.ok && safeToBuffer && isM3u8Content(finalUrl, contentType)) {
     const manifestText = await upstream.text();
     if (manifestText.trimStart().startsWith("#EXTM3U")) {
       const origin = new URL(request.url).origin;
