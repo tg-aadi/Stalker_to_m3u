@@ -238,7 +238,7 @@ export async function handleXtreamPlayerApi(
       portalKey,
       session.token,
       proxyOpts,
-      { type: "vod", category: categoryId || "*", page: 1, pages: 15 },
+      { type: "vod", category: categoryId || "*", page: 1, pages: 8 },
       logger
     );
     const vodMap: Record<string, string> = {};

@@ -27,7 +27,7 @@ import {
 } from "./hits";
 import { createRequestLogger } from "./logger";
 import { generateM3U } from "./m3u";
-import { fetchThroughProxy, getProxyPool } from "./proxy";
+import { fetchThroughProxy, getProxyPool, proxyFetch } from "./proxy";
 import {
   analyzePortalFeatures,
   createCatchupStreamCandidates,
@@ -339,10 +339,42 @@ async function handleCatchupStream(
     if (lastResp) return lastResp;
   }
 
+  let redirectTarget = validCandidates[0];
+  if (validCandidates.length > 1) {
+    for (const candidateUrl of validCandidates.slice(0, 3)) {
+      try {
+        const probeRes = await proxyFetch(
+          env,
+          ctx,
+          candidateUrl,
+          {
+            method: "GET",
+            headers: {
+              "User-Agent": customUa,
+              Referer: referer,
+              Range: "bytes=0-1",
+            },
+            redirect: "follow",
+            signal: AbortSignal.timeout(3000),
+          },
+          proxyOpts,
+          logger
+        );
+        try { await probeRes.response.body?.cancel(); } catch {}
+        if (probeRes.response.ok || probeRes.response.status === 206) {
+          redirectTarget = candidateUrl;
+          break;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+  }
+
   return new Response(null, {
     status: 302,
     headers: withCors({
-      Location: validCandidates[0],
+      Location: redirectTarget,
       "X-Used-Proxy": session.usedProxy || "DIRECT",
     }),
   });
@@ -534,13 +566,12 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
     if (targets.length === 0) {
       return jsonResponse({ error: "No matching portals configured", reports: [] }, 404);
     }
-    const reports = await Promise.all(
-      targets.map(async (entry) => {
-        const pKey = await getPortalCacheKey(entry.portal);
-        const pOpts = resolveProxyOptions(env, url, entry.portal);
-        return analyzePortalFeatures(env, ctx, entry.portal, pKey, pOpts, logger);
-      })
-    );
+    const reports = [];
+    for (const entry of targets) {
+      const pKey = await getPortalCacheKey(entry.portal);
+      const pOpts = resolveProxyOptions(env, url, entry.portal);
+      reports.push(await analyzePortalFeatures(env, ctx, entry.portal, pKey, pOpts, logger));
+    }
     return jsonResponse({ count: reports.length, reports });
   }
 
@@ -1298,7 +1329,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
         if (type === "vod" || type === "all") {
           const hasExplicitPage = url.searchParams.has("page");
           const vodPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
-          const vodPages = Number.parseInt(url.searchParams.get("pages") || (hasExplicitPage ? "1" : "20"), 10) || 1;
+          const vodPages = Number.parseInt(url.searchParams.get("pages") || (hasExplicitPage ? "1" : "8"), 10) || 1;
           try {
             const vodRes = await getVodList(
               env,

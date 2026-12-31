@@ -955,11 +955,11 @@ export async function getVodList(
   logger?: RequestLogger
 ): Promise<{ items: VodItem[]; categories: VodCategory[]; totalItems: number; page: number; cached: boolean }> {
   const page = Math.max(1, opts.page ?? 1);
-  const pages = Math.min(25, Math.max(1, opts.pages ?? 1));
+  const pages = Math.min(12, Math.max(1, opts.pages ?? 1));
   const category = opts.category || "*";
   const search = (opts.search || "").trim();
   const ttl = parseIntEnv(env.VOD_CACHE_TTL, 1800, 60);
-  const cacheKey = `${portalCachePrefix(portalKey)}${opts.type}:v5:list:${category}:p${page}x${pages}:${search.toLowerCase()}`;
+  const cacheKey = `${portalCachePrefix(portalKey)}${opts.type}:v6:list:${category}:p${page}x${pages}:${search.toLowerCase()}`;
 
   const mapRawItem = (
     item: Record<string, unknown>,
@@ -1019,6 +1019,7 @@ export async function getVodList(
     }
 
     let lastErr: unknown = null;
+    let hadValidResponse = false;
     for (const q of queries) {
       try {
         const resApi = await stalkerGetJson<{ data?: Array<Record<string, unknown>>; total_items?: number | string }>(
@@ -1030,6 +1031,7 @@ export async function getVodList(
           proxyOpts,
           logger
         );
+        hadValidResponse = true;
         const raw = Array.isArray(resApi.data.js?.data)
           ? resApi.data.js!.data
           : Array.isArray(resApi.data.js)
@@ -1049,7 +1051,7 @@ export async function getVodList(
         });
       }
     }
-    if (lastErr) throw lastErr;
+    if (!hadValidResponse && lastErr) throw lastErr;
     return { raw: [], total: 0 };
   };
 
@@ -1133,8 +1135,8 @@ export async function getVodList(
           items = movieOnly;
         } else if (fallbackCats.length > 0) {
           try {
-            const catsToFetch = fallbackCats.slice(0, pages > 1 ? 6 : 1);
-            const perCatPages = pages > 1 ? Math.max(2, Math.min(5, Math.ceil(pages / catsToFetch.length))) : 1;
+            const catsToFetch = fallbackCats.slice(0, pages > 1 ? 3 : 1);
+            const perCatPages = pages > 1 ? 2 : 1;
             const catBundles = await Promise.all(
               catsToFetch.map((mc) =>
                 fetchOrderedPages("vod", String(mc.id), page, perCatPages, "").catch(() => ({ raw: [] as Array<Record<string, unknown>>, total: 0 }))
@@ -1737,14 +1739,14 @@ export async function analyzePortalFeatures(
         genres: [] as Genre[],
         cached: false,
       })),
-      getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "vod", category: "*", page: 1, pages: 5 }, logger).catch(() => ({
+      getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "vod", category: "*", page: 1, pages: 1 }, logger).catch(() => ({
         items: [] as VodItem[],
         categories: [] as VodCategory[],
         totalItems: 0,
         page: 1,
         cached: false,
       })),
-      getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "series", category: "*", page: 1, pages: 2 }, logger).catch(() => ({
+      getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "series", category: "*", page: 1, pages: 1 }, logger).catch(() => ({
         items: [] as VodItem[],
         categories: [] as VodCategory[],
         totalItems: 0,
