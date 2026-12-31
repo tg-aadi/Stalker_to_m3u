@@ -1,0 +1,15 @@
+# Copy this file to .dev.vars for local development with `npm run dev`
+# NEVER commit .dev.vars to git!
+
+# Optional API key to protect your worker (when set, pass ?key=... or X-API-Key header or Authorization: Bearer ...)
+# API_KEY=change-me-to-a-strong-secret
+
+# Default Stalker-Portal credentials
+STALKER_HOST=example.com
+STALKER_MAC=00:1A:79:00:00:00
+STALKER_SERIAL=
+STALKER_DEVICE_ID=
+STALKER_DEVICE_ID_2=
+
+# Optional multi-portal JSON array (allows switching with ?portal=<id>)
+# PORTALS_JSON=[{"id":"main","name":"Main Portal","host":"portal1.example.com","mac":"00:1A:79:11:22:33","serial":"","deviceId":"","deviceId2":"","stbType":"MAG250"},{"id":"backup","name":"Backup Portal","host":"portal2.example.com","mac":"00:1A:79:44:55:66","protocol":"http"}]
