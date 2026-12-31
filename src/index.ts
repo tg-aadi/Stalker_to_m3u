@@ -29,6 +29,7 @@ import { createRequestLogger } from "./logger";
 import { generateM3U } from "./m3u";
 import { fetchThroughProxy, getProxyPool } from "./proxy";
 import {
+  analyzePortalFeatures,
   createCatchupStreamLink,
   createStreamLink,
   diagnosePortal,
@@ -267,8 +268,9 @@ async function handleCatchupStream(
   let session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, false, logger);
   let streamUrl = "";
   let lastLinkErr = "";
+  const catchupOpts = { ...opts, portalKey };
   try {
-    streamUrl = await createCatchupStreamLink(env, ctx, portal, session.token, proxyOpts, opts, logger);
+    streamUrl = await createCatchupStreamLink(env, ctx, portal, session.token, proxyOpts, catchupOpts, logger);
   } catch (err) {
     lastLinkErr = err instanceof Error ? err.message : String(err);
     logger.warn("catchup_link_retry_after_refresh", { error: lastLinkErr });
@@ -278,7 +280,7 @@ async function handleCatchupStream(
     await invalidateSession(env, portalKey);
     session = await resolveSessionWithRetry(env, ctx, portal, portalKey, proxyOpts, true, logger);
     try {
-      streamUrl = await createCatchupStreamLink(env, ctx, portal, session.token, proxyOpts, opts, logger);
+      streamUrl = await createCatchupStreamLink(env, ctx, portal, session.token, proxyOpts, catchupOpts, logger);
     } catch (err) {
       lastLinkErr = err instanceof Error ? err.message : String(err);
     }
@@ -483,6 +485,24 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
       return jsonResponse({ ok: removed, id });
     }
     return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+
+  // Analyze all configured portals (or ?portal=) for Catchup, EPG, VOD & Series capabilities
+  if (path === "/api/portals/analyze" && (request.method === "GET" || request.method === "POST")) {
+    const all = await loadAllPortals(env);
+    const filterId = url.searchParams.get("portal")?.trim().toLowerCase();
+    const targets = filterId ? all.filter((e) => e.portal.id === filterId) : all;
+    if (targets.length === 0) {
+      return jsonResponse({ error: "No matching portals configured", reports: [] }, 404);
+    }
+    const reports = await Promise.all(
+      targets.map(async (entry) => {
+        const pKey = await getPortalCacheKey(entry.portal);
+        const pOpts = resolveProxyOptions(env, url, entry.portal);
+        return analyzePortalFeatures(env, ctx, entry.portal, pKey, pOpts, logger);
+      })
+    );
+    return jsonResponse({ count: reports.length, reports });
   }
 
   // Diagnose & auto-fix stubborn portals (tests API paths, UA profiles, GET/POST, autoDeviceIds, get_all_channels vs get_ordered_list)
@@ -1235,7 +1255,7 @@ async function handleRequest(request: Request, env: AppEnv, ctx: ExecutionContex
         if (type === "vod" || type === "all") {
           const hasExplicitPage = url.searchParams.has("page");
           const vodPage = Number.parseInt(url.searchParams.get("page") || "1", 10) || 1;
-          const vodPages = Number.parseInt(url.searchParams.get("pages") || (hasExplicitPage ? "1" : "15"), 10) || 1;
+          const vodPages = Number.parseInt(url.searchParams.get("pages") || (hasExplicitPage ? "1" : "20"), 10) || 1;
           try {
             const vodRes = await getVodList(
               env,

@@ -553,6 +553,7 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
         <select id="portalSelect" title="Select Portal"></select>
         <button id="addPortalBtn" class="btn-sm">+ Portal</button>
         <button id="managePortalsBtn" class="btn-sm">⚙ Manage</button>
+        <button id="analyzePortalsBtn" class="btn-sm">⚡ Analyze All</button>
         <button id="purgeCacheBtn" class="btn-sm btn-danger">Purge Cache</button>
         <span class="pill" id="statusPill"><span class="dot warn" id="statusDot"></span><span id="statusText">Connecting...</span></span>
       </div>
@@ -1074,10 +1075,12 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
           category: $(prefix + "Category").value || "*",
           search: $(prefix + "Search").value.trim(),
           page,
+          pages: 4,
         });
         if (type === "series") state.seriesPage = data.page || 1;
         else state.vodPage = data.page || 1;
-        $(prefix + "PagePill").textContent = "Page " + (data.page || 1) + " / " + Math.max(1, Math.ceil((data.totalItems || 0) / 14));
+        const shownCount = Array.isArray(data.items) ? data.items.length : 0;
+        $(prefix + "PagePill").textContent = "Page " + (data.page || 1) + " • " + shownCount + " shown (total ~" + (data.totalItems || shownCount) + ")";
 
         const catSel = $(prefix + "Category");
         const activePortalKey = state.portalId || "__default__";
@@ -2025,6 +2028,39 @@ export function renderDashboardHtml(bootstrap: DashboardBootstrap): string {
       a.download = "stalker-proxy-hits.json";
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    });
+
+    $("analyzePortalsBtn").addEventListener("click", async () => {
+      openModal("⚡ Portal Feature Analysis (Catchup • EPG • VOD • Series)", '<div class="empty">Analyzing all configured portals...</div>');
+      try {
+        const res = await apiFetch("/api/portals/analyze", {}, { method: "POST" });
+        const reports = res.reports || [];
+        if (reports.length === 0) {
+          $("modalBody").innerHTML = '<div class="empty">No portals configured.</div>';
+          return;
+        }
+        const rows = reports.map((r) => {
+          const chTxt = (r.channels?.total || 0) + " ch (" + (r.channels?.archiveEnabled || 0) + " archive)";
+          const epgTxt = r.epg?.working ? ("OK (" + r.epg.sampleCount + ", " + r.epg.pastShowsCount + " past)") : "None";
+          const vodTxt = r.vod?.working ? ("OK (" + r.vod.categories + " cats, ~" + r.vod.totalItems + " items)") : "None";
+          const serTxt = r.series?.working ? ("OK (" + r.series.categories + " cats)") : "None";
+          const cuTxt = r.catchup?.mode && r.catchup.mode !== "none" ? r.catchup.mode : "None";
+          return "<tr>" +
+            "<td><strong>" + escapeHtml(r.portalName || r.portalId) + "</strong><br><span style='font-size:0.72rem;color:var(--muted)'>" + escapeHtml(r.host) + "</span></td>" +
+            "<td>" + escapeHtml(chTxt) + "</td>" +
+            "<td><span class='badge " + (r.epg?.working ? "green" : "amber") + "'>" + escapeHtml(epgTxt) + "</span></td>" +
+            "<td><span class='badge " + (r.vod?.working ? "green" : "amber") + "'>" + escapeHtml(vodTxt) + "</span></td>" +
+            "<td>" + escapeHtml(serTxt) + "</td>" +
+            "<td><span class='badge " + (cuTxt !== "None" ? "green" : "amber") + "'>" + escapeHtml(cuTxt) + "</span></td>" +
+          "</tr>";
+        }).join("");
+        $("modalBody").innerHTML =
+          '<div class="table-wrap"><table><thead><tr><th>Portal</th><th>Live / Archive</th><th>EPG</th><th>VOD</th><th>Series</th><th>Catchup</th></tr></thead><tbody>' +
+          rows +
+          "</tbody></table></div>";
+      } catch (err) {
+        $("modalBody").innerHTML = '<div class="empty">' + escapeHtml(err.message) + "</div>";
+      }
     });
 
     // Apply defaults from Worker env

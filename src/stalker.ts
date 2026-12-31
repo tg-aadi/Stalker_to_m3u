@@ -1115,40 +1115,53 @@ export async function getVodList(
       let items: VodItem[] = rawItems.map((item, idx) => mapRawItem(item, idx, catMap, opts.type === "series"));
       let effectiveCategories = categories;
 
-      // For VOD Movies on default category=*, keep movies only (avoid mixing TV Series into /vod.m3u8)
+      // For VOD Movies on default category=*, keep movies only and top up from movie categories if mixed with series
       if (opts.type === "vod" && category === "*" && !search && items.length > 0) {
         const movieOnly = items.filter((it) => !it.isSeries);
-        if (movieOnly.length > 0) {
-          items = movieOnly;
-        } else {
-          // Portals like Fusion (gk) and Ditto return 100% TV Series on page 1 of sortby=added;
-          // jump to the first real movie category for this portal.
-          const movieCat =
-            categories.find(
-              (c) =>
-                String(c.id) !== "*" &&
-                !/series|show|serial|episode|upcoming|trailer|\bcam\b|hdts/i.test(String(c.title || ""))
-            ) ||
-            categories.find(
-              (c) =>
-                String(c.id) !== "*" &&
-                !/series|show|serial|episode|upcoming|trailer/i.test(String(c.title || ""))
+        const movieCats = categories.filter(
+          (c) =>
+            String(c.id) !== "*" &&
+            !/series|show|serial|episode|upcoming|trailer|\bcam\b|hdts/i.test(String(c.title || ""))
+        );
+        const fallbackCats = movieCats.length > 0
+          ? movieCats
+          : categories.filter(
+              (c) => String(c.id) !== "*" && !/series|show|serial|episode|upcoming|trailer/i.test(String(c.title || ""))
             );
-          if (movieCat) {
-            try {
-              const mcPage = await fetchOrderedPages("vod", String(movieCat.id), page, pages, "");
-              const mcItems = mcPage.raw.map((item, idx) => mapRawItem(item, idx, catMap, false));
-              const mcMovies = mcItems.filter((it) => !it.isSeries);
-              if (mcMovies.length > 0) {
-                items = mcMovies;
-                totalItems = mcPage.total || mcMovies.length;
-              } else if (mcItems.length > 0) {
-                items = mcItems;
-                totalItems = mcPage.total || mcItems.length;
+
+        if (movieOnly.length > 0 && (pages <= 1 || movieOnly.length >= Math.min(40, pages * 8) || fallbackCats.length === 0)) {
+          items = movieOnly;
+        } else if (fallbackCats.length > 0) {
+          try {
+            const catsToFetch = fallbackCats.slice(0, pages > 1 ? 6 : 1);
+            const perCatPages = pages > 1 ? Math.max(2, Math.min(5, Math.ceil(pages / catsToFetch.length))) : 1;
+            const catBundles = await Promise.all(
+              catsToFetch.map((mc) =>
+                fetchOrderedPages("vod", String(mc.id), page, perCatPages, "").catch(() => ({ raw: [] as Array<Record<string, unknown>>, total: 0 }))
+              )
+            );
+            const combined: VodItem[] = [...movieOnly];
+            const seenVod = new Set(combined.map((it) => it.id));
+            let catTotalSum = 0;
+            for (const cb of catBundles) {
+              if (cb.total > 0) catTotalSum += cb.total;
+              for (let idx = 0; idx < cb.raw.length; idx++) {
+                const mapped = mapRawItem(cb.raw[idx], idx, catMap, false);
+                if (!mapped.isSeries && !seenVod.has(mapped.id)) {
+                  seenVod.add(mapped.id);
+                  combined.push(mapped);
+                }
               }
-            } catch (err) {
-              logger?.warn("vod_movie_category_fallback_failed", { error: err instanceof Error ? err.message : String(err) });
             }
+            if (combined.length > 0) {
+              items = combined;
+              totalItems = Math.max(totalItems, catTotalSum, combined.length);
+            } else if (movieOnly.length > 0) {
+              items = movieOnly;
+            }
+          } catch (err) {
+            logger?.warn("vod_movie_category_fallback_failed", { error: err instanceof Error ? err.message : String(err) });
+            if (movieOnly.length > 0) items = movieOnly;
           }
         }
       }
@@ -1428,6 +1441,12 @@ export async function createStreamLink(
   return "";
 }
 
+function formatXtreamTimeshiftDate(utcSec: number): string {
+  const d = new Date(utcSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}:${pad(d.getUTCHours())}-${pad(d.getUTCMinutes())}`;
+}
+
 export function buildCatchupUrlFromLive(
   liveUrl: string,
   utc: number,
@@ -1435,12 +1454,21 @@ export function buildCatchupUrlFromLive(
   durationSec = 3600
 ): string {
   const parsed = new URL(liveUrl);
-  // Flussonic archive URLs: .../index.m3u8 -> .../index-<utc>-<duration>.m3u8 when no token query is present
-  if (/\/(index|mono|video)\.m3u8$/i.test(parsed.pathname) && !parsed.search) {
-    parsed.searchParams.set("utc", String(utc));
-    parsed.searchParams.set("lutc", String(lutc));
+  // 1. Xtream / XUI upstream: http://host:port/live/user/pass/123.ts -> /timeshift/user/pass/60/YYYY-MM-DD:HH-mm/123.ts
+  const xtMatch = parsed.pathname.match(/^\/(?:live\/)?([^/]+)\/([^/]+)\/(\d+)(\.(?:ts|m3u8))?$/i);
+  if (xtMatch && !parsed.searchParams.has("token")) {
+    const [, user, pass, id, ext = ".ts"] = xtMatch;
+    const durMin = Math.max(1, Math.round(durationSec / 60));
+    const startStr = formatXtreamTimeshiftDate(utc);
+    parsed.pathname = `/timeshift/${user}/${pass}/${durMin}/${startStr}/${id}${ext}`;
     return parsed.toString();
   }
+  // 2. Flussonic archive URLs: .../index.m3u8 -> .../timeshift_abs-<utc>.m3u8
+  if (/\/(index|mono|video)\.m3u8$/i.test(parsed.pathname)) {
+    parsed.pathname = parsed.pathname.replace(/\/(index|mono|video)\.m3u8$/i, `/timeshift_abs-${utc}.m3u8`);
+    return parsed.toString();
+  }
+  // 3. Stalker / Ministra / Generic universal query timeshift
   parsed.searchParams.set("utc", String(utc));
   parsed.searchParams.set("lutc", String(lutc));
   if (durationSec > 0 && !parsed.searchParams.has("duration")) {
@@ -1455,16 +1483,33 @@ export async function createCatchupStreamLink(
   portal: PortalConfig,
   token: string,
   proxyOpts: ProxyFetchOptions,
-  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string },
+  opts: { idOrCmd: string; utc: number; lutc?: number; duration?: number; epgId?: string; portalKey?: string; channelId?: string },
   logger?: RequestLogger
 ): Promise<string> {
   const utc = Math.floor(opts.utc);
   const lutc = Math.floor(opts.lutc || Date.now() / 1000);
   const duration = Math.max(60, Math.floor(opts.duration || 3600));
+  let resolvedEpgId = opts.epgId;
 
-  // 1. Try Stalker tv_archive create_link if epgId is provided
-  if (opts.epgId) {
-    const archiveCmds = [`auto /media/${opts.epgId}.mpg`, `/media/${opts.epgId}.mpg`];
+  // Auto-resolve epgId from EPG if caller (e.g. OTT Navigator M3U) only provided utc
+  if (!resolvedEpgId && utc > 0) {
+    try {
+      const chLookup = opts.channelId || opts.idOrCmd;
+      const epgList = await getShortEpg(env, ctx, portal, token, proxyOpts, chLookup, 40, logger, opts.portalKey);
+      const match = epgList.find((p) => {
+        const st = Number(p.start_timestamp || 0);
+        const en = Number(p.stop_timestamp || 0);
+        return p.id && st > 0 && en > 0 && utc >= st - 300 && utc <= en + 60;
+      });
+      if (match?.id) resolvedEpgId = String(match.id);
+    } catch {
+      // Non-fatal: continue to live-URL timeshift fallback
+    }
+  }
+
+  // 1. Try Stalker tv_archive create_link if epgId is available
+  if (resolvedEpgId) {
+    const archiveCmds = [`auto /media/${resolvedEpgId}.mpg`, `/media/${resolvedEpgId}.mpg`];
     for (const cmd of archiveCmds) {
       try {
         const query = `type=tv_archive&action=create_link&cmd=${encodeURIComponent(cmd)}&series=&forced_storage=0&disable_ad=0&download=0&JsHttpRequest=1-xml`;
@@ -1487,14 +1532,14 @@ export async function createCatchupStreamLink(
         }
       } catch (err) {
         logger?.warn("tv_archive_create_link_failed", {
-          epgId: opts.epgId,
+          epgId: resolvedEpgId,
           error: err instanceof Error ? err.message : String(err),
         });
       }
     }
   }
 
-  // 2. Fallback: create live stream link and attach universal utc/lutc/duration timeshift parameters
+  // 2. Fallback: create live stream link and transform into Xtream / Flussonic / utc timeshift URL
   const liveUrl = await createStreamLink(
     env,
     ctx,
@@ -1520,7 +1565,7 @@ export async function getShortEpg(
   portalKey?: string
 ): Promise<EpgProgram[]> {
   const fetchEpg = async (): Promise<EpgProgram[]> => {
-    const api = await stalkerGetJson<EpgProgram[]>(
+    const shortList = await stalkerGetJson<EpgProgram[]>(
       env,
       ctx,
       portal,
@@ -1528,8 +1573,51 @@ export async function getShortEpg(
       token,
       proxyOpts,
       logger
-    );
-    return Array.isArray(api.data.js) ? api.data.js : [];
+    )
+      .then((api) => (Array.isArray(api.data.js) ? api.data.js : []))
+      .catch(() => [] as EpgProgram[]);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const hasPast = shortList.some((p) => Number(p.stop_timestamp || 0) > 0 && Number(p.stop_timestamp || 0) < nowSec);
+    if (shortList.length > 0 && hasPast) {
+      return shortList;
+    }
+
+    // Fallback/enrichment: fetch today's EPG table (many portals only return past archived shows here)
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const tableApi = await stalkerGetJson<{ data?: EpgProgram[] } | EpgProgram[]>(
+        env,
+        ctx,
+        portal,
+        `type=epg&action=get_simple_data_table&ch_id=${encodeURIComponent(channelId)}&date=${today}&p=1&JsHttpRequest=1-xml`,
+        token,
+        proxyOpts,
+        logger
+      );
+      const rawJs = tableApi.data.js;
+      const tableList = Array.isArray(rawJs)
+        ? rawJs
+        : rawJs && typeof rawJs === "object" && Array.isArray(rawJs.data)
+          ? rawJs.data
+          : [];
+      if (tableList.length > 0) {
+        const merged = [...tableList];
+        const seen = new Set(merged.map((p) => `${p.start_timestamp || p.time}|${p.name}`));
+        for (const p of shortList) {
+          const k = `${p.start_timestamp || p.time}|${p.name}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(p);
+          }
+        }
+        return merged;
+      }
+    } catch {
+      // Ignore if portal doesn't support get_simple_data_table
+    }
+
+    return shortList;
   };
 
   if (portalKey) {
@@ -1538,4 +1626,111 @@ export async function getShortEpg(
     return res.value;
   }
   return fetchEpg();
+}
+
+export interface PortalFeatureReport {
+  portalId: string;
+  portalName: string;
+  host: string;
+  ok: boolean;
+  error?: string;
+  channels: { total: number; archiveEnabled: number };
+  epg: { working: boolean; sampleCount: number; pastShowsCount: number };
+  vod: { working: boolean; categories: number; totalItems: number; fetchedSample: number };
+  series: { working: boolean; categories: number; totalItems: number };
+  catchup: { mode: "tv_archive" | "timeshift" | "none"; testedUrl?: string };
+}
+
+export async function analyzePortalFeatures(
+  env: AppEnv,
+  ctx: ExecutionContext | null,
+  portal: PortalConfig,
+  portalKey: string,
+  proxyOpts: ProxyFetchOptions,
+  logger?: RequestLogger
+): Promise<PortalFeatureReport> {
+  const report: PortalFeatureReport = {
+    portalId: portal.id,
+    portalName: portal.name,
+    host: portal.host,
+    ok: false,
+    channels: { total: 0, archiveEnabled: 0 },
+    epg: { working: false, sampleCount: 0, pastShowsCount: 0 },
+    vod: { working: false, categories: 0, totalItems: 0, fetchedSample: 0 },
+    series: { working: false, categories: 0, totalItems: 0 },
+    catchup: { mode: "none" },
+  };
+
+  try {
+    const session = await getSession(env, ctx, portal, portalKey, proxyOpts, false, logger);
+    const [chBundle, vodRes, seriesRes] = await Promise.all([
+      getChannels(env, ctx, portal, portalKey, session.token, proxyOpts, false, logger).catch(() => ({
+        channels: [] as Channel[],
+        genres: [] as Genre[],
+        cached: false,
+      })),
+      getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "vod", category: "*", page: 1, pages: 5 }, logger).catch(() => ({
+        items: [] as VodItem[],
+        categories: [] as VodCategory[],
+        totalItems: 0,
+        page: 1,
+        cached: false,
+      })),
+      getVodList(env, ctx, portal, portalKey, session.token, proxyOpts, { type: "series", category: "*", page: 1, pages: 2 }, logger).catch(() => ({
+        items: [] as VodItem[],
+        categories: [] as VodCategory[],
+        totalItems: 0,
+        page: 1,
+        cached: false,
+      })),
+    ]);
+
+    const archiveChs = chBundle.channels.filter((c) => c.archive);
+    report.channels = { total: chBundle.channels.length, archiveEnabled: archiveChs.length };
+    report.vod = {
+      working: vodRes.items.length > 0,
+      categories: vodRes.categories.length,
+      totalItems: vodRes.totalItems,
+      fetchedSample: vodRes.items.length,
+    };
+    report.series = {
+      working: seriesRes.items.length > 0,
+      categories: seriesRes.categories.length,
+      totalItems: seriesRes.totalItems,
+    };
+
+    const probeCh = archiveChs[0] || chBundle.channels[0];
+    if (probeCh) {
+      const epg = await getShortEpg(env, ctx, portal, session.token, proxyOpts, probeCh.id, 30, logger, portalKey).catch(() => []);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const past = epg.filter((p) => Number(p.stop_timestamp || 0) > 0 && Number(p.stop_timestamp || 0) < nowSec);
+      report.epg = { working: epg.length > 0, sampleCount: epg.length, pastShowsCount: past.length };
+
+      if (archiveChs.length > 0 || past.length > 0) {
+        const testUtc = past[0]?.start_timestamp ? Number(past[0].start_timestamp) : nowSec - 3600;
+        const testEpgId = past[0]?.id ? String(past[0].id) : undefined;
+        const cuUrl = await createCatchupStreamLink(
+          env,
+          ctx,
+          portal,
+          session.token,
+          proxyOpts,
+          { idOrCmd: probeCh.streamId, utc: testUtc, duration: 1800, epgId: testEpgId, portalKey, channelId: probeCh.id },
+          logger
+        ).catch(() => "");
+        if (cuUrl) {
+          report.catchup = {
+            mode: testEpgId && !cuUrl.includes("utc=") ? "tv_archive" : "timeshift",
+            testedUrl: cuUrl.slice(0, 120),
+          };
+        }
+      }
+    }
+
+    report.ok = chBundle.channels.length > 0 || vodRes.items.length > 0;
+    return report;
+  } catch (err) {
+    report.error = err instanceof Error ? err.message : String(err);
+    return report;
+  }
 }

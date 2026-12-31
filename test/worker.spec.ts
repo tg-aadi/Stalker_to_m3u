@@ -578,9 +578,18 @@ describe("Workers runtime KV & HTTP endpoints", () => {
 
     const cu = buildCatchupUrlFromLive("https://cdn.example.com/live/101/index.m3u8?token=abc", 1700000000, 1700003600, 1800);
     expect(cu).toContain("token=abc");
-    expect(cu).toContain("utc=1700000000");
-    expect(cu).toContain("lutc=1700003600");
-    expect(cu).toContain("duration=1800");
+    expect(cu).toContain("/timeshift_abs-1700000000.m3u8");
+
+    const xtCu = buildCatchupUrlFromLive("http://cdn.example.com:8080/live/alice/secret/101.ts", 1700000000, 1700003600, 3600);
+    expect(xtCu).toContain("/timeshift/alice/secret/60/2023-11-14:22-13/101.ts");
+
+    const genericCu = buildCatchupUrlFromLive("http://cdn.example.com:8080/play/live.php?stream=101", 1700000000, 1700003600, 1800);
+    expect(genericCu).toContain("utc=1700000000");
+    expect(genericCu).toContain("lutc=1700003600");
+    expect(genericCu).toContain("duration=1800");
+
+    const analyzeResp = await exports.default.fetch("https://example.com/api/portals/analyze", { method: "POST" });
+    expect(analyzeResp.status).toBe(404);
 
     const tsResp = await exports.default.fetch("https://example.com/timeshift/default/any/60/2026-12-30:10-00/101.ts");
     expect(tsResp.status).toBe(400);
